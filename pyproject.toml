@@ -1,0 +1,49 @@
+[project]
+name = "invoice-rag"
+version = "0.1.0"
+description = "Local, CPU-only hybrid RAG over high-value receipts (SROIE)"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "huggingface-hub==2.5.0",
+    "pyarrow==26.0.1",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.3",
+]
+
+[project.scripts]
+invoice-rag = "invoice_rag.cli:main"
+
+[dependency-groups]
+dev = [
+    "hypothesis==6.170.26",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.6",
+]
+
+[build-system]
+requires = ["uv_build>=0.11.7,<0.12"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF"]
+
+[tool.mypy]
+python_version = "3.13"
+strict = true
+files = ["src", "scripts", "tests"]
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+module = ["pyarrow.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+markers = ["integration: needs the real models and a running Ollama (run with -m integration)"]

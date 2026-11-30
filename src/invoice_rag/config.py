@@ -1,0 +1,51 @@
+"""All runtime settings in one place.
+
+Every field can be overridden by an environment variable with the ``RAG_`` prefix
+(``RAG_HIGH_VALUE_PERCENTILE=90``, ``RAG_MULTI_QUERY=true``) or by a ``.env`` file.
+"""
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="RAG_", env_file=".env", extra="ignore")
+
+    # Paths
+    raw_jsonl: Path = Path("data/raw/sroie.jsonl")
+    db_path: Path = Path("data/invoices.db")
+    qdrant_path: Path = Path("data/qdrant")
+
+    # Dataset (SROIE, CC-BY-4.0, Hugging Face mirror pinned to one revision)
+    dataset_repo: str = "jsdnrs/ICDAR2019-SROIE"
+    dataset_revision: str = "bffe40c26759f3376ec2b3ae9031dbba54cd587c"
+    currency: str = "MYR"  # dataset fact: every SROIE receipt is Malaysian
+
+    # Scope: only records with total >= this percentile of all non-null totals are indexed
+    high_value_percentile: float = Field(default=75.0, gt=0, lt=100)
+
+    # Embeddings and reranker (same model + revision for documents and queries)
+    embed_model: str = "Qwen/Qwen3-Embedding-0.6B"
+    embed_revision: str = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    rerank_model: str = "BAAI/bge-reranker-base"
+    rerank_revision: str = "2cfc18c9415c912f9d8155881c133215df768a70"
+
+    # Retrieval
+    top_k_dense: int = Field(default=20, ge=1)
+    top_k_bm25: int = Field(default=20, ge=1)
+    rrf_k: int = Field(default=60, ge=1)
+    rerank_candidates: int = Field(default=20, ge=1)
+    rerank_top_n: int = Field(default=5, ge=1)
+    multi_query: bool = False
+    n_queries: int = Field(default=3, ge=1)
+
+    # Generation backend: native Ollama or any OpenAI-compatible server (e.g. vLLM)
+    llm_backend: Literal["ollama", "openai"] = "ollama"
+    llm_base_url: str = "http://localhost:11434"
+    answer_model: str = "qwen3:4b"
+    rewrite_model: str = "qwen3:1.7b"
+    llm_temperature: float = 0.0
+    llm_timeout_s: float = Field(default=120.0, gt=0)
