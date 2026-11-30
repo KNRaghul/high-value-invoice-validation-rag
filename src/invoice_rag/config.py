@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     # Embeddings and reranker (same model + revision for documents and queries)
     embed_model: str = "Qwen/Qwen3-Embedding-0.6B"
     embed_revision: str = "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
+    embed_max_seq_length: int = Field(default=512, ge=8)  # longest SROIE receipt is ~450 tokens
+    embed_batch_size: int = Field(default=16, ge=1)
     rerank_model: str = "BAAI/bge-reranker-base"
     rerank_revision: str = "2cfc18c9415c912f9d8155881c133215df768a70"
 
