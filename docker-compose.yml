@@ -1,0 +1,33 @@
+# NOT VERIFIED: written for the setup below but never built or run (no Docker daemon was
+# available on the development machine). See README "Docker".
+#
+# Host prerequisites:
+#   1. data/ prepared on the host: download_data.py, `invoice-rag load`, `invoice-rag index`.
+#   2. Models in the host Hugging Face cache (the first `invoice-rag index` / `search` fetches them).
+#   3. Host Ollama with qwen3:4b and qwen3:1.7b, listening on an address the container can reach.
+#      By default Ollama listens on 127.0.0.1 only, which a container cannot reach; set
+#      OLLAMA_HOST (e.g. 0.0.0.0:11434, firewalled) on the host service.
+services:
+  api:
+    build: .
+    image: invoice-rag:0.1.0
+    ports:
+      - "127.0.0.1:8000:8000" # reachable from this host only
+    environment:
+      RAG_LLM_BASE_URL: http://host.docker.internal:11434
+      RAG_DB_PATH: /app/data/invoices.db
+      RAG_QDRANT_PATH: /app/data/qdrant
+      RAG_RAW_JSONL: /app/data/raw/sroie.jsonl
+      RAG_LOG_LEVEL: INFO
+      HF_HUB_OFFLINE: "1"
+    volumes:
+      - ./data:/app/data # SQLite + embedded Qdrant: stop host CLI commands while the API runs
+      - ${HOME}/.cache/huggingface:/hf # pinned embedder + reranker revisions
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # needed on Linux
+    mem_limit: 6g # measured peak RSS of the API process's models: ~4.3 GB
+    # Shutdown: uvicorn waits up to 330 s for in-flight requests, then cancels them; a job already
+    # running on the worker still finishes (worst case ~900 s: rewrite + 2 answer attempts at
+    # RAG_LLM_TIMEOUT_S=300) before the lifespan closes Qdrant and SQLite. 21m covers 330 + 900 s.
+    stop_grace_period: 21m
+    restart: unless-stopped

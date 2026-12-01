@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     top_k_bm25: int = Field(default=20, ge=1)
     rrf_k: int = Field(default=60, ge=1)
     rerank_candidates: int = Field(default=20, ge=1)
-    rerank_top_n: int = Field(default=5, ge=1)
+    rerank_top_n: int = Field(default=3, ge=1)  # LLM prompt cost: ~20 tok/s on this CPU
     multi_query: bool = False
     n_queries: int = Field(default=3, ge=1)
 
@@ -50,4 +50,9 @@ class Settings(BaseSettings):
     answer_model: str = "qwen3:4b"
     rewrite_model: str = "qwen3:1.7b"
     llm_temperature: float = 0.0
-    llm_timeout_s: float = Field(default=120.0, gt=0)
+    llm_seed: int = 0
+    llm_num_ctx: int = Field(default=8192, ge=512)  # 5 receipts of up to ~950 tokens + prompt
+    llm_timeout_s: float = Field(default=300.0, gt=0)  # 3 full receipts measured 135 s
+
+    # Logging (JSON lines on stderr)
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"

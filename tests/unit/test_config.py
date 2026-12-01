@@ -9,7 +9,8 @@ from invoice_rag.config import Settings
 def test_defaults() -> None:
     s = Settings(_env_file=None)
     assert s.high_value_percentile == 75
-    assert (s.top_k_dense, s.top_k_bm25, s.rrf_k, s.rerank_top_n) == (20, 20, 60, 5)
+    assert (s.top_k_dense, s.top_k_bm25, s.rrf_k, s.rerank_top_n) == (20, 20, 60, 3)
+    assert s.llm_timeout_s == 300.0
     assert s.multi_query is False
     assert s.n_queries == 3
     assert s.llm_backend == "ollama"
@@ -23,13 +24,13 @@ def test_defaults() -> None:
 def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RAG_HIGH_VALUE_PERCENTILE", "90")
     monkeypatch.setenv("RAG_MULTI_QUERY", "true")
-    monkeypatch.setenv("RAG_RERANK_TOP_N", "3")
+    monkeypatch.setenv("RAG_RERANK_TOP_N", "4")
     monkeypatch.setenv("RAG_LLM_BACKEND", "openai")
     monkeypatch.setenv("RAG_LLM_BASE_URL", "http://vllm:8000/v1")
     s = Settings(_env_file=None)
     assert s.high_value_percentile == 90
     assert s.multi_query is True
-    assert s.rerank_top_n == 3
+    assert s.rerank_top_n == 4
     assert s.llm_backend == "openai"
     assert s.llm_base_url == "http://vllm:8000/v1"
 

@@ -52,6 +52,10 @@ class Embedder:
 
     def embed_query(self, text: str) -> list[float]:
         vecs = self._model.encode(
-            [text], prompt_name="query", normalize_embeddings=True, convert_to_numpy=True
+            [text],
+            prompt_name="query",
+            normalize_embeddings=True,
+            convert_to_numpy=True,
+            show_progress_bar=False,
         )
         return np.asarray(vecs, dtype=np.float32)[0].tolist()  # type: ignore[no-any-return]
