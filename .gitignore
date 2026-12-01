@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project data: the dataset is downloaded by scripts/download_data.py, never committed
+data/

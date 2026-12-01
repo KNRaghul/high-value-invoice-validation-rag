@@ -16,6 +16,8 @@ def test_defaults() -> None:
     assert s.llm_temperature == 0.0
     assert s.currency == "MYR"
     assert s.db_path == Path("data/invoices.db")
+    assert s.embed_max_seq_length == 1024
+    assert s.embed_revision == "97b0c614be4d77ee51c0cef4e5f07c00f9eb65b3"
 
 
 def test_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:

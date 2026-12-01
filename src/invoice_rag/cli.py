@@ -15,6 +15,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
     sub.add_parser("load", help="parse the raw SROIE JSONL into SQLite and flag high-value records")
     sub.add_parser("index", help="embed + index new/changed high-value records (Qdrant + FTS5)")
+    search = sub.add_parser("search", help="hybrid retrieval + rerank for one question")
+    search.add_argument("question")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     settings = Settings()
@@ -54,8 +56,48 @@ def main(argv: list[str] | None = None) -> int:
         embedder = Embedder.from_settings(settings)
         with closing(store.connect(settings.db_path)) as conn:
             report = sync(conn, settings.qdrant_path, embedder)
-        print(json.dumps({**asdict(report), "embed_model": embedder.model_name,
-                          "embed_revision": embedder.revision}))
+        print(
+            json.dumps(
+                {
+                    **asdict(report),
+                    "embed_model": embedder.model_name,
+                    "embed_revision": embedder.revision,
+                }
+            )
+        )
+    elif args.cmd == "search":
+        from invoice_rag.embed import Embedder
+        from invoice_rag.index import open_qdrant
+        from invoice_rag.retrieve import Reranker, Retriever
+
+        embedder, reranker = Embedder.from_settings(settings), Reranker.from_settings(settings)
+        with (
+            closing(store.connect(settings.db_path)) as conn,
+            closing(open_qdrant(settings.qdrant_path)) as client,
+        ):
+            res = Retriever(settings, conn, client, embedder, reranker).retrieve(args.question)
+        print(
+            json.dumps(
+                {
+                    "filters": asdict(res.filters),
+                    "allowed": res.allowed,
+                    "candidates": res.candidates,
+                    "hits": [
+                        {
+                            "record_id": h.record.id,
+                            "vendor": h.record.vendor,
+                            "date": h.record.date,
+                            "total": h.record.total,
+                            "rrf": round(h.rrf_score, 5),
+                            "rerank": None if h.rerank_score is None else round(h.rerank_score, 4),
+                        }
+                        for h in res.hits
+                    ],
+                    "timings_ms": res.timings_ms,
+                },
+                indent=1,
+            )
+        )
     return 0
 
 

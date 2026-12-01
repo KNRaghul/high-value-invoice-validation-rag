@@ -125,3 +125,17 @@ def high_value_records(conn: sqlite3.Connection) -> list[Record]:
         d["line_items"] = json.loads(d["line_items"])
         out.append(Record(**d))
     return out
+
+
+def get_records(conn: sqlite3.Connection, ids: list[str]) -> list[Record]:
+    """Records for ``ids``, in the order given; unknown ids are skipped."""
+    cur = conn.execute(
+        f"SELECT {_COLUMNS} FROM records WHERE id IN ({', '.join('?' * len(ids))})", ids
+    )
+    names = _COLUMNS.split(", ")
+    by_id = {}
+    for row in cur:
+        d = dict(zip(names, row, strict=True))
+        d["line_items"] = json.loads(d["line_items"])
+        by_id[d["id"]] = Record(**d)
+    return [by_id[i] for i in ids if i in by_id]

@@ -33,6 +33,7 @@ FTS_SCHEMA = (
 class DocumentEmbedder(Protocol):
     model_name: str
     revision: str
+    max_seq_length: int
     dim: int
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]: ...
@@ -69,6 +70,7 @@ def _payload(r: Record, e: DocumentEmbedder) -> dict[str, Any]:
         "content_hash": r.content_hash(),
         "embed_model": e.model_name,
         "embed_revision": e.revision,
+        "embed_max_seq_length": e.max_seq_length,
     }
 
 
@@ -86,15 +88,20 @@ def _ensure_collection(client: QdrantClient, dim: int) -> None:
         raise ValueError(f"collection has dim {size}, embedder has {dim}: delete the Qdrant folder")
 
 
-def indexed_vectors(client: QdrantClient) -> dict[str, tuple[str, str, str]]:
-    """record_id -> (content_hash, embed_model, embed_revision) for every stored point."""
-    out: dict[str, tuple[str, str, str]] = {}
+def indexed_vectors(client: QdrantClient) -> dict[str, tuple[str, str, str, int]]:
+    """record_id -> (content_hash, model, revision, max_seq_length) for every stored point."""
+    out: dict[str, tuple[str, str, str, int]] = {}
     offset: Any = None
     while True:
         points, offset = client.scroll(COLLECTION, limit=256, offset=offset, with_payload=True)
         for p in points:
             pl = p.payload or {}
-            out[pl["record_id"]] = (pl["content_hash"], pl["embed_model"], pl["embed_revision"])
+            out[pl["record_id"]] = (
+                pl["content_hash"],
+                pl["embed_model"],
+                pl["embed_revision"],
+                pl["embed_max_seq_length"],
+            )
         if offset is None:
             return out
 
@@ -107,7 +114,7 @@ def sync(conn: sqlite3.Connection, qdrant_path: Path, embedder: DocumentEmbedder
         _ensure_collection(client, embedder.dim)
         current = indexed_vectors(client)
         stale = sorted(set(current) - set(wanted))
-        version = (embedder.model_name, embedder.revision)
+        version = (embedder.model_name, embedder.revision, embedder.max_seq_length)
         todo = [r for rid, r in wanted.items() if current.get(rid) != (r.content_hash(), *version)]
         if stale:
             client.delete(COLLECTION, models.PointIdsList(points=[point_id(i) for i in stale]))

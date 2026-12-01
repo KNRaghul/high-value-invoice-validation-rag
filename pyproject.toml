@@ -57,5 +57,5 @@ ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra -m 'not integration'"
 markers = ["integration: needs the real models and a running Ollama (run with -m integration)"]

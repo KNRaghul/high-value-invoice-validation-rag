@@ -1,6 +1,7 @@
 import json
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -168,6 +169,6 @@ def test_cli_load(
     assert out["records"] == 4
     assert out["high_value"] == 1  # threshold 3.25 -> only X4
     assert out["threshold"] == 3.25
-    with sqlite3.connect(db) as c:
+    with closing(sqlite3.connect(db)) as c:
         rev = c.execute("SELECT value FROM meta WHERE key = 'dataset_revision'").fetchone()
     assert rev is not None
