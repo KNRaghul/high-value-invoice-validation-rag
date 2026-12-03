@@ -13,8 +13,8 @@ uv run pytest -m "" --cov=invoice_rag       # everything, with coverage (fails u
 
 | Suite | Marker | Needs | Run time (measured) |
 |---|---|---|---|
-| `tests/unit/` | none (run by default) | nothing: no network, no model downloads, no Ollama | ~19 s |
-| `tests/integration/` | `integration` (skipped by default via `addopts = -m 'not integration'`) | the pinned Qwen3-Embedding-0.6B and bge-reranker-base in the Hugging Face cache, and a running Ollama with `qwen3:4b` and `qwen3:1.7b` | ~4.5 min (whole `--all` run: 4 min 42 s) |
+| `tests/unit/` | none (run by default) | nothing: no network, no model downloads, no Ollama | ~19 s (580 tests: 17.2 s in pytest, 18.9 s wall) |
+| `tests/integration/` | `integration` (skipped by default via `addopts = -m 'not integration'`) | the pinned Qwen3-Embedding-0.6B and bge-reranker-base in the Hugging Face cache, and a running Ollama with `qwen3:4b` and `qwen3:1.7b` | ~5 min (whole `--all` run: 321 s in pytest, 5 min 27 s wall) |
 
 Set `HF_HUB_OFFLINE=1` once the models are cached, so model loading makes no network calls.
 
@@ -22,8 +22,10 @@ Set `HF_HUB_OFFLINE=1` once the models are cached, so model loading makes no net
 
 Unit tests use small deterministic **stand-ins only for the models**: a hash or bag-of-words
 embedder, a length-based reranker, a scripted LLM, and `httpx.MockTransport` for the LLM HTTP
-contract. SQLite, SQLite FTS5 and embedded Qdrant are always real, in a temporary folder. A unit
-test never claims to test model quality.
+contract. Tests of the answer logic (`test_answer`, `test_security`) also hand it a fixed list of
+retrieved receipts (`FakeRetriever`) instead of running retrieval, which `test_retrieve` and the
+integration suite test. SQLite, SQLite FTS5 and embedded Qdrant are always real, in a temporary
+folder. A unit test never claims to test model quality.
 
 Integration tests use the real embedder, reranker and Ollama models, with nothing mocked. They
 include a real `uvicorn` process that is stopped with SIGTERM while a query is running.
@@ -34,12 +36,12 @@ hashing and cleaning up all run for real.
 
 ## Where each required category lives
 
-594 tests are collected: 563 unit and 31 integration. Counts are collected items, after
+611 tests are collected: 580 unit and 31 integration. Counts are collected items, after
 parametrisation.
 
 | Category | Files (collected tests) | What they pin down |
 |---|---|---|
-| Unit | `test_parsing` (54), `test_records_store` (24), `test_config` (8), `test_index` (12), `test_filters` (64), `test_retrieve` (28), `test_answer` (49), `test_llm` (27), `test_multiquery` (11), `test_pipeline` (12), `test_logs` (7), `test_download_data` (8), `test_evaluate` (35) | parsing rules, threshold maths, incremental sync, filters, RRF, the ablation switches, grounding, LLM clients, JSON logs, the download script, the golden set's ground truth against SQL, evaluation metrics, the stratified subset, and a full evaluation run with a simulated crash and `--resume` |
+| Unit | `test_parsing` (54), `test_records_store` (24), `test_config` (8), `test_index` (12), `test_filters` (64), `test_retrieve` (28), `test_answer` (64), `test_llm` (27), `test_multiquery` (11), `test_pipeline` (13), `test_logs` (7), `test_download_data` (8), `test_evaluate` (36) | parsing rules, threshold maths, incremental sync, filters, RRF, the ablation switches, grounding (including numbered-list markers), the amount note and when it is added, the reranker being off and not loaded by default, LLM clients, JSON logs, the download script, the golden set's ground truth against SQL, evaluation metrics, the stratified subset, the evaluation plan (the amount-note ablation runs only on amount-filtered questions), and a full evaluation run with a simulated crash and `--resume` |
 | Hypothesis property | `test_properties` (102), plus properties in `test_filters`, `test_retrieve`, `test_answer` | grounding accepts exactly the cited receipts' numbers; every comparator phrase selects exactly the matching rows in SQLite; the threshold equals the inclusive percentile; hash follows the serialised text; `parse_date` / `parse_total` round-trip every format; date spans in any order; vendor names match whole words only; every month spelling; RRF union and order independence; any text is a safe FTS5 query |
 | Integration (`-m integration`) | `test_embed_index` (7), `test_retrieve_models` (10), `test_answer_models` (7), `test_api_models` (2), `test_cli` (2), `test_security_models` (3) | real embedder, reranker, Ollama (both backends), multi-query, the API in-process and as a real uvicorn process (graceful SIGTERM), the CLI end to end |
 | Failure | `test_failures` (22), plus failure cases in `test_api`, `test_llm`, `test_multiquery` | Ollama invalid JSON / HTTP 500 / transport errors through `/query` (status follows the last attempt); reranker crash → 500 with request id; corrupt SQLite and Qdrant lock held elsewhere → startup fails cleanly; failed ingest → `/health` degraded; CLI usage errors and missing or malformed input; no index → nothing printed, everything closed |

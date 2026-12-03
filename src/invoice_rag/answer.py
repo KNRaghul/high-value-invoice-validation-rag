@@ -175,6 +175,24 @@ def split_dates(text: str) -> tuple[list[str | None], str]:
     return found, upper
 
 
+_LIST_MARKER = re.compile(r"(?:^|(?<=[\n:;,]))[ \t]*\(?(\d{1,2})[.)](?=[ \t]+\D)", re.MULTILINE)
+
+
+def strip_list_markers(text: str) -> str:
+    """Blank numbered-list markers ("1.", "2)", "(3)") at the start of list items, so list numbers
+    are not checked as amounts. Only when they really number a list: the markers found must be
+    exactly 1, 2, ..., n in order with n >= 2. A lone "Total: 9." is left alone, so an invented
+    number cannot hide behind list syntax."""
+    found = list(_LIST_MARKER.finditer(text))
+    if len(found) < 2 or [int(m[1]) for m in found] != list(range(1, len(found) + 1)):
+        return text
+    out, last = [], 0
+    for m in found:
+        out += [text[last : m.start()], " "]
+        last = m.end()
+    return "".join([*out, text[last:]])
+
+
 def check_grounding(ans: Answer, hits: list[Hit], *, question: str = "") -> list[str]:
     """Problems that stop ``ans`` from being accepted; empty when it is grounded."""
     shown = {h.record.id: h.record for h in hits}
@@ -186,6 +204,7 @@ def check_grounding(ans: Answer, hits: list[Hit], *, question: str = "") -> list
     text = ans.answer
     for rid in dict.fromkeys(ans.citations):  # cited ids only, as whole tokens
         text = re.sub(rf"(?<![\w-]){re.escape(rid)}(?![\w-])", " ", text)
+    text = strip_list_markers(text)
     dates, rest = split_dates(text)
     cited_dates = {r.date for r in cited}
     cited_days = {d[4:] for d in cited_dates if d}  # "-MM-DD"
@@ -209,12 +228,33 @@ def check_grounding(ans: Answer, hits: list[Hit], *, question: str = "") -> list
     return problems
 
 
-def build_messages(question: str, records: list[Record]) -> list[Message]:
+def build_messages(question: str, records: list[Record], note: str = "") -> list[Message]:
     blocks = "\n\n".join(f"[receipt id={r.id}]\n{r.serialise()}" for r in records)
+    note_text = f"Note: {note}\n\n" if note else ""
     return [
         {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": f"Receipts:\n\n{blocks}\n\nQuestion: {question}"},
+        {"role": "user", "content": f"Receipts:\n\n{blocks}\n\n{note_text}Question: {question}"},
     ]
+
+
+_WORDS = {">": "over", ">=": "at least", "<": "under", "<=": "at most"}
+
+
+def amount_note(amount: Sequence[tuple[str, float]]) -> str:
+    """Prompt note for receipts chosen by a deterministic amount filter, e.g. 'over RM 164.00'.
+    An exact amount (the filter's +/- 0.005 band) reads as 'exactly RM 63.60'."""
+    if len(amount) == 2 and {op for op, _ in amount} == {">=", "<="}:
+        lo, hi = sorted(v for _, v in amount)
+        if round(hi - lo, 3) == 0.01:
+            parts = [f"exactly RM {lo + 0.005:.2f}"]
+        else:
+            parts = [f"{_WORDS[op]} RM {v:.2f}" for op, v in amount]
+    else:
+        parts = [f"{_WORDS[op]} RM {v:.2f}" for op, v in amount]
+    return (
+        f"every receipt below was selected because its total is {' and '.join(parts)}, "
+        "so each one already satisfies the amount condition in the question."
+    )
 
 
 def answer_question(
@@ -230,7 +270,10 @@ def answer_question(
     if not ret.hits:
         return Result("not_found", NOT_FOUND, [], False, 0, ret, queries, timings_ms=timings)
 
-    messages = build_messages(question, [h.record for h in ret.hits])
+    note = ""
+    if s.answer_amount_note and ret.filters.amount and ret.allowed is not None:
+        note = amount_note(ret.filters.amount)  # only when an amount filter chose the receipts
+    messages = build_messages(question, [h.record for h in ret.hits], note)
     problems: list[str] = []
     draft: str | None = None
     status: Literal["could_not_verify", "llm_error"] = "could_not_verify"

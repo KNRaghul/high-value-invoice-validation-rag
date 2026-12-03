@@ -43,10 +43,16 @@ class Settings(BaseSettings):
     rerank_top_n: int = Field(default=3, ge=1)  # LLM prompt cost: ~20 tok/s on this CPU
     multi_query: bool = False
     n_queries: int = Field(default=3, ge=1)
-    # Ablation switches (the evaluation turns one off at a time; production keeps all on)
+    # Retrieval stages. The reranker is off by default: in the M7 evaluation every retrieval
+    # metric was better without it (MRR 0.959 vs 0.905) and it costs ~2 s per query on CPU.
+    # The evaluation's ablations switch one stage at a time.
+    use_reranker: bool = False
     use_dense: bool = True
     use_bm25: bool = True
     use_filters: bool = True
+    # Tell the answer model that the receipts shown already satisfy the question's amount
+    # condition, when a deterministic amount filter selected them (see answer.py).
+    answer_amount_note: bool = True
 
     # Generation backend: native Ollama or any OpenAI-compatible server (e.g. vLLM)
     llm_backend: Literal["ollama", "openai"] = "ollama"

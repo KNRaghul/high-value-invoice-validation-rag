@@ -393,3 +393,87 @@ def test_a_cited_id_is_blanked_only_as_a_whole_token() -> None:
     ans = Answer(answer="It came to RM91,007.50.", citations=["RM9", "X100"], found=True)
     problems = check_grounding(ans, [Hit(rm9, 0.0), Hit(H1, 0.0)])
     assert problems == ["number 91007.5 does not appear in any cited receipt"]
+
+
+# --- M8: numbered lists and the amount note -----------------------------------------------------
+
+from invoice_rag.answer import amount_note, strip_list_markers  # noqa: E402
+
+S1_TWICE = rec("X201", "SANYU STATIONERY SHOP", "15/01/2018", "220.00", ["A4 PAPER 45.00"])
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # the M7 V-002 draft shape: an inline numbered list after a colon, items after commas
+        "You have three purchases: 1. AIK HUAT on 2018-03-14 for MYR 1,007.50, "
+        "2. SANYU on 2018-01-15 for MYR 220.00, 3. SANYU on 2018-01-15 for MYR 220.00",
+        "Purchases:\n1) AIK HUAT 1,007.50\n2) SANYU 220.00\n3) SANYU 220.00",
+        "(1) AIK HUAT 1,007.50; (2) SANYU 220.00",
+    ],
+)
+def test_numbered_lists_do_not_fail_grounding(text: str) -> None:
+    hits = [Hit(H1, 0.0), Hit(S1, 0.0), Hit(S1_TWICE, 0.0)]
+    ans = Answer(answer=text, citations=["X100", "X200", "X201"], found=True)
+    assert check_grounding(ans, hits) == []
+
+
+@pytest.mark.parametrize(
+    ("text", "number"),
+    [
+        ("Total: 9. Paid in cash.", "9"),  # a lone marker-like number is still an amount
+        ("Items: 1. Paint, 4. Brush", "4"),  # not 1, 2, ... in order: not a list
+        ("It cost 2. 50 ringgit", "2"),  # "2." followed by a digit is not a list marker
+    ],
+)
+def test_marker_like_numbers_outside_a_list_are_still_checked(text: str, number: str) -> None:
+    ans = Answer(answer=text, citations=["X100"], found=True)
+    assert any(f"number {number} " in p for p in check_grounding(ans, [Hit(H1, 0.0)]))
+
+
+def test_strip_list_markers_keeps_amounts() -> None:
+    text = "1. Paint 2.50, 2. Brush 12.90"
+    assert numbers(strip_list_markers(text)) == [2.5, 12.9]
+
+
+@pytest.mark.parametrize(
+    ("amount", "words"),
+    [
+        (((">", 164.0),), "over RM 164.00"),
+        ((("<=", 75.25),), "at most RM 75.25"),
+        (((">=", 50.0), ("<=", 100.0)), "at least RM 50.00 and at most RM 100.00"),
+        (((">=", 63.595), ("<=", 63.605)), "exactly RM 63.60"),
+    ],
+)
+def test_amount_note_wording(amount: tuple[tuple[str, float], ...], words: str) -> None:
+    assert f"its total is {words}, so each one already satisfies" in amount_note(amount)
+
+
+class FilteredRetriever(FakeRetriever):
+    def __init__(self, hits: list[Hit], filters: Filters, allowed: int | None) -> None:
+        super().__init__(hits)
+        self.f, self.allowed = filters, allowed
+
+    def retrieve(self, question: str, extra_queries: Sequence[str] = ()) -> Retrieval:
+        return Retrieval(self.f, self.allowed, len(self.hits), self.hits, {})
+
+
+@pytest.mark.parametrize(
+    ("filters", "allowed", "setting", "noted"),
+    [
+        (Filters(amount=((">", 200.0),)), 2, True, True),  # an amount filter chose the receipts
+        (Filters(vendors=("AIK HUAT HARDWARE",)), 1, True, False),  # filtered, but no amount
+        (Filters(), None, True, False),  # unfiltered / vague question
+        (Filters(amount=((">", 200.0),)), 2, False, False),  # RAG_ANSWER_AMOUNT_NOTE=false
+    ],
+)
+def test_amount_note_only_when_an_amount_filter_was_applied(
+    filters: Filters, allowed: int | None, setting: bool, noted: bool
+) -> None:
+    llm = FakeLLM(reply("It was 1,007.50.", ["X100"]))
+    s = Settings(_env_file=None, answer_amount_note=setting)
+    answer_question("receipts over RM 200?", FilteredRetriever(HITS, filters, allowed), llm, s)
+    prompt = llm.calls[0][1][1]["content"]
+    assert ("Note: every receipt below was selected" in prompt) == noted
+    if noted:
+        assert prompt.index("Note:") < prompt.index("Question:")

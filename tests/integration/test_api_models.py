@@ -56,7 +56,7 @@ def env_for(tmp: Path) -> dict[str, str]:
 def test_in_process_with_real_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     for k, v in env_for(tmp_path).items():
         monkeypatch.setenv(k, v)
-    with TestClient(create_app()) as c:  # default build: real embedder, reranker, Ollama client
+    with TestClient(create_app()) as c:  # default build: real embedder + Ollama; no reranker
         h = c.get("/health")
         assert h.status_code == 503 and h.json()["index_ready"] is False
         assert h.json()["llm"] == {
@@ -75,13 +75,15 @@ def test_in_process_with_real_models(tmp_path: Path, monkeypatch: pytest.MonkeyP
         assert body["citations"] == ["H1"]
         assert body["sources"][0]["vendor"] == "AIK HUAT HARDWARE"
         assert "310" in body["answer"]
-        assert {"embed", "rerank", "llm"} <= set(body["timings_ms"])
+        assert {"embed", "dense", "bm25", "llm"} <= set(body["timings_ms"])
+        assert "rerank" not in body["timings_ms"]  # RAG_USE_RERANKER defaults to false
 
         low = c.post("/query", json={"question": "paint from MR DIY"}).json()
         assert (low["status"], low["attempts"]) == ("not_found", 0)
         metrics = c.get("/metrics").text
         assert 'invoice_rag_queries_total{status="answered"} 1.0' in metrics
-        assert 'invoice_rag_stage_duration_seconds_count{stage="rerank"} 1.0' in metrics
+        assert 'invoice_rag_stage_duration_seconds_count{stage="llm"} 1.0' in metrics
+        assert 'stage="rerank"' not in metrics
     index.open_qdrant(tmp_path / "qdrant").close()  # lifespan released the lock
 
 

@@ -151,12 +151,14 @@ def open_components(
 
 
 def build_components(s: Settings) -> Components:
-    """Load the real models (embedder, reranker) and the configured LLM client."""
+    """Load the real models (embedder; the reranker only if RAG_USE_RERANKER) and the configured
+    LLM client."""
     from invoice_rag.embed import Embedder
     from invoice_rag.retrieve import Reranker
 
     _quiet_model_loading()
-    return open_components(s, Embedder.from_settings(s), Reranker.from_settings(s), make_client(s))
+    reranker = Reranker.from_settings(s) if s.use_reranker else None
+    return open_components(s, Embedder.from_settings(s), reranker, make_client(s))
 
 
 def close_components(c: Components) -> None:

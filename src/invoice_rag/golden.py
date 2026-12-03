@@ -20,6 +20,7 @@ Vendors whose name is ambiguous (another vendor string normalises to the same co
 it) are not used in templates, so a question names exactly one vendor.
 """
 
+import difflib
 import random
 import re
 import sqlite3
@@ -36,7 +37,7 @@ SIZES = {
     "A2": 25,
     "A3": 15,
     "A4": 15,
-    "A5": 15,
+    "A5": 12,
     "A6": 10,
     "U1": 12,
     "U2": 8,
@@ -63,8 +64,13 @@ NEAR_DUPLICATES = {
     "X51009453729": "X51005453729",
     "X51006329388": "X51006328913",
 }
-# Vendor labels that are the same shop as another label (same GST number and address).
+# Vendor labels that are the same shop as another label (same GST number and address). Most such
+# groups are found from the data by vendor_aliases(); this set is a hand-checked extra guard.
 ALIASED_VENDORS = {"MYDIN MART SRI MUDA", "TRI SHAAS SDN BHD"}
+_GST = re.compile(r"GST[^0-9]{0,25}(\d{12})")
+TYPO_RATIO = 0.85  # vendor cores this similar are OCR spellings of one name
+# Ties the data cannot break (both spellings printed equally often): the real trading names.
+PREFERRED_SPELLINGS = {"GL HANDICRAFT & TAIL ORING", "YONG SOON FATT S/B"}
 
 INVENTED = [
     "Zephyr Quantum Bakery",
@@ -107,6 +113,7 @@ class Question:
 @dataclass
 class Data:
     recs: list[Rec]
+    excluded: set[str] = field(default_factory=set)  # labels never named in a template
     by_core: dict[str, list[Rec]] = field(default_factory=dict)
     cls: dict[str, str] = field(default_factory=dict)  # record id -> relevance class
 
@@ -130,12 +137,51 @@ class Data:
         return [r for r in self.recs if r.high]
 
 
+def vendor_aliases(rows: Iterable[tuple[str, str]]) -> tuple[dict[str, str], set[str]]:
+    """Vendor labels that share a GST registration number (read from the OCR text) belong to one
+    business. If every pair of their cores is OCR-similar (difflib ratio >= TYPO_RATIO), they are
+    spellings of one name ("KEDA PAPAN YEW CHJAN" for "KEDAI PAPAN YEW CHUAN"): each maps to the
+    group's most frequent label; a tie goes to the spelling the receipts themselves print.
+    Otherwise the group has different trading names on one registration (e.g. a franchise and its
+    operator): its labels are returned as excluded, so no template names them.
+    -> (label -> canonical label, excluded labels)"""
+    freq: dict[str, int] = defaultdict(int)
+    groups: dict[str, set[str]] = defaultdict(set)
+    texts: dict[str, list[str]] = defaultdict(list)  # GST -> squashed OCR of its receipts
+    for vendor, ocr in rows:
+        freq[vendor] += 1
+        m = _GST.search(ocr.upper())
+        if m:
+            groups[m.group(1)].add(vendor)
+            texts[m.group(1)].append(re.sub(r"[^A-Z0-9]", "", ocr.upper()))
+    canon: dict[str, str] = {}
+    excluded: set[str] = set()
+    for gst, labels in groups.items():
+        if len(labels) < 2:
+            continue
+        cores = [core(v) for v in labels]
+        similar = all(
+            difflib.SequenceMatcher(None, a, b).ratio() >= TYPO_RATIO for a in cores for b in cores
+        )
+        if similar:
+            printed = {v: sum(core(v) in t for t in texts[gst]) for v in labels}
+            main = sorted(
+                labels, key=lambda v: (-freq[v], -printed[v], v not in PREFERRED_SPELLINGS, v)
+            )[0]
+            canon.update({v: main for v in labels if v != main})
+        else:
+            excluded |= labels
+    return canon, excluded
+
+
 def load(conn: sqlite3.Connection) -> Data:
     rows = conn.execute(
         "SELECT id, vendor, date, total, ocr_text, content_hash, is_high_value"
         " FROM records ORDER BY id"
     ).fetchall()
-    return Data([Rec(i, v, d, t, o, h, bool(hv)) for i, v, d, t, o, h, hv in rows])
+    canon, excluded = vendor_aliases((v, o) for _, v, _, _, o, _, _ in rows)
+    recs = [Rec(i, canon.get(v, v), d, t, o, h, bool(hv)) for i, v, d, t, o, h, hv in rows]
+    return Data(recs, excluded)
 
 
 # --- Names, dates, amounts as a user would write them ------------------------------------------
@@ -176,7 +222,7 @@ def unambiguous(d: Data) -> set[str]:
     out: set[str] = set()
     for c, recs in d.by_core.items():
         names = {r.vendor for r in recs}
-        if len(c) < 3 or len(names) != 1 or names & ALIASED_VENDORS:
+        if len(c) < 3 or len(names) != 1 or names & (ALIASED_VENDORS | d.excluded):
             continue
         if any(o != c and (o in c or c in o) for o in cores):
             continue
@@ -298,7 +344,7 @@ def _amount_exact(d: Data, rnd: random.Random, n: int) -> list[Question]:
                 f"A4-{k + 1:03}",
                 "answerable",
                 "A4 exact amount",
-                f"Which receipt had a total of {say_amount(r.total, k)}?",
+                f"Which receipts had a total of {say_amount(r.total, k)}?",
                 (r.id,),
                 (r.total,),
             )
@@ -314,7 +360,12 @@ def _item(d: Data, rnd: random.Random, n: int) -> list[Question]:
         rs = [r for r in d.high if rx.search(r.ocr.upper()) or extra.get(r.id) == w]
         if 1 <= len(rs) <= 3:
             pool.append((w, rs))
-    forms = ["Which receipt includes {i}?", "Where did I buy {i}?", "Which receipt has {i} on it?"]
+    # Plural on purpose: up to 3 receipts match, and a complete answer cites them all.
+    forms = [
+        "Which receipts include {i}?",
+        "Where did I buy {i}?",
+        "Which receipts have {i} on them?",
+    ]
     out = []
     for k, (w, rs) in enumerate(rnd.sample(pool, min(n, len(pool)))):
         out.append(
@@ -430,8 +481,9 @@ def _low_receipt(d: Data, rnd: random.Random, n: int) -> list[Question]:
     """A vendor (by core, any spelling) that has high-value receipts, on a date where it has
     only below-threshold ones. The byte-identical SROIE pair is always included."""
     groups: dict[tuple[str, str], list[Rec]] = defaultdict(list)
+    skip = ALIASED_VENDORS | d.excluded  # another label of the same business could answer
     for c, recs in d.by_core.items():
-        if any(r.high for r in recs):
+        if any(r.high for r in recs) and not {r.vendor for r in recs} & skip:
             for r in recs:
                 if r.date:
                     groups[(c, r.date)].append(r)

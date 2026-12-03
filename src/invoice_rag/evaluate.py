@@ -19,6 +19,7 @@ import math
 import os
 import random
 import re
+import sqlite3
 import statistics
 import time
 from collections import defaultdict
@@ -30,19 +31,24 @@ from typing import Any
 from invoice_rag import pipeline, store
 from invoice_rag.answer import answer_question
 from invoice_rag.config import Settings
+from invoice_rag.filters import VendorIndex, extract_filters
 from invoice_rag.golden import Question, build, classes
 from invoice_rag.multiquery import paraphrase
 from invoice_rag.retrieve import Retrieval, Retriever
 
 log = logging.getLogger(__name__)
 
+# The full system is the default configuration (no reranker since M8). Each ablation changes one
+# setting. "answer_on": "amount" answers every question whose filter has an amount condition
+# (instead of the shared subset), for a paired test of the amount note in the prompt.
 SYSTEMS: dict[str, dict[str, Any]] = {
     "full": {},
-    "no_rerank": {"rerank": False},
+    "with_reranker": {"use_reranker": True},
     "dense_only": {"use_bm25": False},
     "bm25_only": {"use_dense": False},
     "no_filters": {"use_filters": False},
     "multi_query": {"multi_query": True},
+    "no_amount_note": {"answer_amount_note": False, "answer_on": "amount"},
 }
 KS = (1, 3, 5, 10, 20)
 
@@ -203,14 +209,14 @@ class Capture:
 
 
 def system_settings(base: Settings, name: str) -> Settings:
-    return base.model_copy(update={k: v for k, v in SYSTEMS[name].items() if k != "rerank"})
+    return base.model_copy(update={k: v for k, v in SYSTEMS[name].items() if k != "answer_on"})
 
 
 def run_question(
     c: pipeline.Components, s: Settings, name: str, q: Question, answer: bool
 ) -> dict[str, Any]:
     deep = s.model_copy(update={"rerank_top_n": s.rerank_candidates})
-    reranker = None if SYSTEMS[name].get("rerank") is False else c.reranker
+    reranker = c.reranker if s.use_reranker else None
     capture = Capture(Retriever(deep, c.conn, c.client, c.embedder, reranker), s.rerank_top_n)  # type: ignore[arg-type]
     t0 = time.perf_counter()
     row: dict[str, Any] = {
@@ -264,9 +270,10 @@ def golden_digest(qs: Sequence[Question]) -> str:
 
 def prepare(
     out: Path, s: Settings, seed: int, subset: int, resume: bool, vague: Sequence[Any] | None = None
-) -> tuple[list[Question], list[str]]:
+) -> tuple[list[Question], list[str], list[str]]:
     with closing(store.connect(s.db_path)) as conn:
         qs = build(conn, seed=seed, vague=vague)
+        amount_qids = amount_filtered(conn, qs)
     digest = golden_digest(qs)
     manifest_path = out / "manifest.json"
     if manifest_path.exists():
@@ -284,7 +291,7 @@ def prepare(
             raise SystemExit(
                 "--resume refused: the golden set, seed, subset size or settings changed"
             )
-        return qs, m["subset"]
+        return qs, m["subset"], m.get("amount_qids", [])
     out.mkdir(parents=True, exist_ok=True)
     sub = stratified_subset(qs, subset, seed)
     with (out / "golden.jsonl").open("w", encoding="utf-8") as f:
@@ -294,27 +301,40 @@ def prepare(
         "seed": seed,
         "subset_n": subset,
         "subset": sub,
+        "amount_qids": amount_qids,
         "golden_sha256": digest,
         "questions": len(qs),
         "systems": list(SYSTEMS),
         "settings": json.loads(s.model_dump_json()),
     }
     manifest_path.write_text(json.dumps(manifest, indent=1))
-    return qs, sub
+    return qs, sub, amount_qids
 
 
 def plan(
-    qs: Sequence[Question], subset: Sequence[str], systems: Sequence[str]
+    qs: Sequence[Question],
+    subset: Sequence[str],
+    systems: Sequence[str],
+    amount_qids: Sequence[str] = (),
 ) -> list[tuple[str, str, bool]]:
     """(system, qid, answer?) in run order: retrieval-only passes first (fast), then answers for
-    the full system on every question, then each ablation's answers on the shared subset."""
-    sub = set(subset)
-    work = [
-        (name, q.qid, False) for name in systems if name != "full" for q in qs if q.qid not in sub
-    ]
+    the full system on every question, then each ablation's answers on the shared subset, then
+    the amount-note ablation on the amount-filtered questions (answers only: its retrieval is
+    the full system's)."""
+    sub, amount = set(subset), set(amount_qids)
+    usual = [n for n in systems if n != "full" and not SYSTEMS[n].get("answer_on")]
+    special = [n for n in systems if SYSTEMS[n].get("answer_on") == "amount"]
+    work = [(name, q.qid, False) for name in usual for q in qs if q.qid not in sub]
     work += [("full", q.qid, True) for q in qs] if "full" in systems else []
-    work += [(name, q.qid, True) for name in systems if name != "full" for q in qs if q.qid in sub]
+    work += [(name, q.qid, True) for name in usual for q in qs if q.qid in sub]
+    work += [(name, q.qid, True) for name in special for q in qs if q.qid in amount]
     return work
+
+
+def amount_filtered(conn: sqlite3.Connection, qs: Sequence[Question]) -> list[str]:
+    """Questions whose deterministic filter has an amount condition (the amount note applies)."""
+    vi = VendorIndex(v for (v,) in conn.execute("SELECT DISTINCT vendor FROM records"))
+    return [q.qid for q in qs if extract_filters(q.question, vi).amount]
 
 
 def run(
@@ -329,9 +349,9 @@ def run(
     build_components: Callable[[Settings], pipeline.Components] = pipeline.build_components,
     vague: Sequence[Any] | None = None,
 ) -> None:
-    qs, sub = prepare(out, s, seed, subset, resume, vague)
+    qs, sub, amount_qids = prepare(out, s, seed, subset, resume, vague)
     by_id = {q.qid: q for q in qs}
-    work = plan(qs, sub, systems)
+    work = plan(qs, sub, systems, amount_qids)
     for name in systems:
         end_last_line(out / f"{name}.jsonl")
     done = {name: read_checkpoint(out / f"{name}.jsonl") for name in systems}
@@ -345,7 +365,8 @@ def run(
     )
     if not todo:
         return
-    c = build_components(s)
+    needs_reranker = any(system_settings(s, n).use_reranker for n in systems)
+    c = build_components(s.model_copy(update={"use_reranker": needs_reranker}))
     try:
         t_start = time.perf_counter()
         for k, (name, qid, answer) in enumerate(todo, 1):
@@ -399,7 +420,7 @@ def summarise(out: Path, cls: dict[str, str]) -> dict[str, Any]:
     }
     for name in m["systems"]:
         rows = read_checkpoint(out / f"{name}.jsonl")
-        if not rows:
+        if not rows or SYSTEMS.get(name, {}).get("answer_on"):
             continue
         sys_out: dict[str, Any] = {"done": len(rows)}
         # retrieval: every question with relevant receipts
@@ -455,7 +476,36 @@ def summarise(out: Path, cls: dict[str, str]) -> dict[str, Any]:
             },
         }
         res["systems"][name] = sys_out
+    res["amount_note"] = _amount_note_pairs(out, qs, cls, m.get("amount_qids", []))
     return res
+
+
+def _amount_note_pairs(
+    out: Path, qs: Sequence[Question], cls: dict[str, str], amount_qids: Sequence[str]
+) -> dict[str, Any]:
+    """Paired comparison on the amount-filtered questions: full system (note in the prompt) vs
+    the same system without the note. Only questions both answered are compared."""
+    full = read_checkpoint(out / "full.jsonl")
+    bare = read_checkpoint(out / "no_amount_note.jsonl")
+    by_id = {q.qid: q for q in qs}
+    pairs = []
+    for qid in amount_qids:
+        a, b = full.get(qid), bare.get(qid)
+        if a and b and a["mode"] == b["mode"] == "answer":
+            pairs.append(
+                (
+                    qid,
+                    answer_metrics(by_id[qid], a, cls)["correct"],
+                    answer_metrics(by_id[qid], b, cls)["correct"],
+                )
+            )
+    return {
+        "n": len(pairs),
+        "correct_with_note": mean(p[1] for p in pairs),
+        "correct_without_note": mean(p[2] for p in pairs),
+        "only_with_note": [p[0] for p in pairs if p[1] > p[2]],
+        "only_without_note": [p[0] for p in pairs if p[2] > p[1]],
+    }
 
 
 def _dist(xs: list[float]) -> dict[str, float]:
@@ -475,7 +525,8 @@ def _dist(xs: list[float]) -> dict[str, float]:
 
 LABELS = {
     "full": "full system",
-    "no_rerank": "no reranker",
+    "with_reranker": "with reranker",
+    "no_amount_note": "no amount note",
     "dense_only": "dense only (no BM25)",
     "bm25_only": "BM25 only (no dense)",
     "no_filters": "no metadata filters",
@@ -610,6 +661,19 @@ def _report_md(summary: dict[str, Any], qs: Sequence[Question], out: Path) -> st
                 f"{cell['answerable']} | {cell['unanswerable']} | {cell['vague']} | {cnv} | "
                 f"{err} | {r['latency_s_subset'].get('mean', '-')} |"
             )
+    note = summary.get("amount_note", {})
+    if note.get("n"):
+        lines += [
+            "",
+            "## Amount note in the prompt (paired, amount-filtered questions)",
+            "",
+            "| Questions | correct with the note | correct without | only right with "
+            "| only right without |",
+            "|---|---|---|---|---|",
+            f"| {note['n']} | {_f(note['correct_with_note'])} | "
+            f"{_f(note['correct_without_note'])} | {', '.join(note['only_with_note']) or '-'} | "
+            f"{', '.join(note['only_without_note']) or '-'} |",
+        ]
     lines += [
         "",
         "## Latency (seconds per question)",

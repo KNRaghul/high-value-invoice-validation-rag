@@ -65,3 +65,35 @@ def test_quiet_model_loading_disables_progress_bars() -> None:
     pipeline._quiet_model_loading()
     assert are_progress_bars_disabled()
     assert not hf_logging.is_progress_bar_enabled()
+
+
+def test_reranker_is_off_by_default_and_not_even_loaded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    from invoice_rag.config import Settings
+    from invoice_rag.embed import Embedder
+    from invoice_rag.retrieve import Reranker
+
+    loaded: list[str] = []
+
+    class Stub:
+        model_name, revision, max_seq_length, dim = "stub", "r", 8, 4
+
+    def fake_embedder(cls: Any, s: Any) -> Any:
+        loaded.append("embedder")
+        return Stub()
+
+    def fake_reranker(cls: Any, s: Any) -> Any:
+        loaded.append("reranker")
+        return object()
+
+    monkeypatch.setattr(Embedder, "from_settings", classmethod(fake_embedder))
+    monkeypatch.setattr(Reranker, "from_settings", classmethod(fake_reranker))
+    s = Settings(_env_file=None, db_path=tmp_path / "db.sqlite", qdrant_path=tmp_path / "q")
+    assert s.use_reranker is False
+    c = pipeline.build_components(s)
+    assert (loaded, c.reranker) == (["embedder"], None)
+    pipeline.close_components(c)
+    c = pipeline.build_components(s.model_copy(update={"use_reranker": True}))
+    assert sorted(loaded[1:]) == ["embedder", "reranker"] and c.reranker is not None
+    pipeline.close_components(c)

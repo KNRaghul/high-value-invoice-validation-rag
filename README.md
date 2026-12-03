@@ -7,8 +7,9 @@ a laptop CPU: no GPU, no hosted API.
 - **Scope:** only receipts at or above a configurable percentile of all totals are indexed
   (default: the top 25 %).
 - **Retrieval:** deterministic metadata filters (vendor, date, amount) → dense search (Qwen3
-  embeddings, embedded Qdrant) + BM25 (SQLite FTS5) → Reciprocal Rank Fusion → cross-encoder
-  reranking (bge-reranker-base).
+  embeddings, embedded Qdrant) + BM25 (SQLite FTS5) → Reciprocal Rank Fusion, with optional
+  cross-encoder reranking (bge-reranker-base). The reranker is **off by default**
+  (`RAG_USE_RERANKER=false`): in the evaluation, retrieval was better without it.
 - **Answering:** a local Qwen3 model (via Ollama, or any OpenAI-compatible server such as vLLM)
   returns schema-constrained JSON `{answer, citations, found}`, validated with Pydantic. Every
   number and date in the answer must appear in a cited receipt, otherwise the model gets one
@@ -16,12 +17,14 @@ a laptop CPU: no GPU, no hosted API.
 
 Every number in this README was measured on the hardware listed under
 [Measured performance](#measured-performance). Nothing is estimated.
+[VERIFICATION.md](VERIFICATION.md) maps each claim to the command that proves it and that
+command's real output. Most of them come from a clean-room run on 2026-12-03: the repository
+copied without `.venv` or `data/`, set up from scratch following this README.
 
-> **Status.** Milestones M0–M7 are built and tested: data, indexes, retrieval, multi-query,
-> grounded answering, a CLI, an HTTP API with JSON logs and Prometheus metrics, the test-quality
-> gates, and a measured evaluation with ablations. The Dockerfile and Compose file are written
-> but **not verified**: no Docker daemon was available to build or run them. Still to come:
-> VERIFICATION.md with a clean-room run (M8).
+> **Status.** Milestones M0–M8 are complete: data, indexes, retrieval, multi-query, grounded
+> answering, a CLI, an HTTP API with JSON logs and Prometheus metrics, the test-quality gates, a
+> measured evaluation with ablations, and a clean-room verification. The Dockerfile and Compose
+> file are written but **not verified**: no Docker daemon was available to build or run them.
 
 ---
 
@@ -71,7 +74,9 @@ question ─► filters (vendor / date / amount, deterministic, no model)
                        ▼
           Reciprocal Rank Fusion (k = 60)  → top 20 candidates
                        ▼
-          bge-reranker-base cross-encoder  → top 3
+          [optional, off by default] bge-reranker-base cross-encoder
+                       ▼
+          top 3 receipts
                        ▼
           qwen3:4b, JSON schema, temperature 0, thinking off
                        ▼
@@ -91,7 +96,7 @@ key fields (company, date, address, total) and the OCR text lines.
 | Source used | Hugging Face mirror [`jsdnrs/ICDAR2019-SROIE`](https://huggingface.co/datasets/jsdnrs/ICDAR2019-SROIE), pinned to revision `bffe40c26759f3376ec2b3ae9031dbba54cd587c` |
 | Licence | **CC-BY-4.0**, as stated in the mirror's licence files |
 | Original | ICDAR 2019 SROIE competition (Huang et al.), `rrc.cvc.uab.es` |
-| Not verified | The official RRC site failed TLS verification ("unable to verify the first certificate") from this machine, so the original terms could not be read; the licence above is the mirror's statement |
+| Not verified | The official RRC site fails TLS certificate verification from this machine (curl: "unable to get local issuer certificate", re-checked 2026-12-03), so the original terms could not be read; the licence above is the mirror's statement |
 
 **The dataset is never committed.** `scripts/download_data.py` downloads the two parquet files
 (510 MB, mostly images) into a temporary folder and keeps only `{key, split, entities, words}`. It
@@ -132,8 +137,9 @@ LLM.
 
 Requirements: Linux or macOS, [uv](https://docs.astral.sh/uv/),
 [Ollama](https://ollama.com) (tested with 0.13.5). Disk used on the test machine: Python
-environment 1.5 GB, embedding model 1.2 GB, reranker 1.1 GB, plus the two Ollama models (2.5 GB
-and 1.4 GB, as listed by Ollama). Peak memory is given under
+environment 1.5 GB, embedding model 1.2 GB, plus the two Ollama models (2.5 GB and 1.4 GB, as
+listed by Ollama). The reranker (1.1 GB) is downloaded only if you turn it on with
+`RAG_USE_RERANKER=true`. Peak memory is given under
 [Measured performance](#measured-performance).
 
 ```bash
@@ -167,7 +173,7 @@ HEAD requests to the Hub, even with a pinned revision.
 |---|---|
 | `invoice-rag load` | Parse `data/raw/sroie.jsonl` into SQLite (upsert by id), recompute the threshold, flag high-value records; prints counts and the threshold |
 | `invoice-rag index` | Make Qdrant and FTS5 match the current high-value set: embed only new/changed records, delete records no longer high-value; prints a sync report |
-| `invoice-rag search "<question>"` | Filters + hybrid retrieval + rerank; prints the filters, the hits with RRF and rerank scores, and per-stage timings |
+| `invoice-rag search "<question>"` | Filters + hybrid retrieval (+ reranking if `RAG_USE_RERANKER=true`); prints the filters, the hits with RRF (and rerank) scores, and per-stage timings |
 | `invoice-rag ask "<question>"` | Full pipeline; prints `status`, `answer`, `citations`, `found`, attempts, grounding problems, the queries searched, the retrieved ids and timings |
 
 `ask` returns one of four statuses:
@@ -230,41 +236,36 @@ Always run **one process** (`--workers 1`): embedded Qdrant holds a folder lock.
   - `invoice_rag_records`, `invoice_rag_high_value_records`, `invoice_rag_indexed_vectors`;
   - the client library's process metrics, e.g. `process_resident_memory_bytes`.
 
-Real output: the API on the full index (247 high-value receipts), Ollama cache cleared first:
+Real output from the clean room (2026-12-03, default settings: no reranker), Ollama cache cleared
+first:
 
 ```text
 $ curl -s localhost:8000/health
 {"status":"ok","records":987,"high_value":247,"indexed":247,"threshold":63.5375,"index_ready":true,
  "llm":{"backend":"ollama","reachable":true,"models_missing":[],"error":null}}
 
-$ curl -s -H 'X-Request-ID: readme-demo-1' -H 'content-type: application/json' \
+$ curl -s -H 'X-Request-ID: readme-demo-2' -H 'content-type: application/json' \
     -d '{"question": "What was the total at BEYOND BROTHERS HARDWARE?"}' localhost:8000/query
-{"request_id": "readme-demo-1", "status": "answered",
- "answer": "The total at BEYOND BROTHERS HARDWARE was MYR 599.45 on 2018-03-14, MYR 67.85 on 2017-11-10, and MYR 63.60 on 2018-02-05.",
- "citations": ["X51005663297", "X51005675914", "X51005677339"], "found": true,
- "sources": [{"record_id": "X51005663297", "vendor": "BEYOND BROTHERS HARDWARE", "date": "2018-03-14", "total": 599.45, "currency": "MYR"},
+{"request_id": "readme-demo-2", "status": "answered",
+ "answer": "The total at BEYOND BROTHERS HARDWARE was MYR 63.60 on 2018-02-05, MYR 67.85 on 2017-11-10, and MYR 599.45 on 2018-03-14.",
+ "citations": ["X51005677339", "X51005675914", "X51005663297"], "found": true,
+ "sources": [{"record_id": "X51005677339", "vendor": "BEYOND BROTHERS HARDWARE", "date": "2018-02-05", "total": 63.6, "currency": "MYR"},
              {"record_id": "X51005675914", "vendor": "BEYOND BROTHERS HARDWARE", "date": "2017-11-10", "total": 67.85, "currency": "MYR"},
-             {"record_id": "X51005677339", "vendor": "BEYOND BROTHERS HARDWARE", "date": "2018-02-05", "total": 63.6, "currency": "MYR"}],
+             {"record_id": "X51005663297", "vendor": "BEYOND BROTHERS HARDWARE", "date": "2018-03-14", "total": 599.45, "currency": "MYR"}],
  "attempts": 1,
- "timings_ms": {"filters": 35.26, "embed": 135.44, "dense": 2.5, "bm25": 3.59, "fuse": 0.14,
-                "rerank": 834.72, "multi_query": 0.0, "retrieve": 1011.65, "llm": 139041.64}}
+ "timings_ms": {"filters": 35.93, "embed": 137.06, "dense": 2.51, "bm25": 4.33, "fuse": 0.14,
+                "multi_query": 0.0, "retrieve": 179.97, "llm": 144526.43}}
 
 $ curl -s -H 'content-type: application/json' -d '{"question": ""}' localhost:8000/query     # HTTP 422
-{"detail":[{"type":"string_too_short","loc":["body","question"],"msg":"String should have at least 1 character"}],"request_id":"5b3beb3b87444a2b8e5bd025d7dd7f95"}
-```
-
-The server log line for that query (stderr, one JSON object per line):
-
-```json
-{"ts": "2026-12-01T08:34:17.673+00:00", "level": "INFO", "logger": "invoice_rag.pipeline", "msg": "query complete", "request_id": "readme-demo-1", "status": "answered", "citations": ["X51005663297", "X51005675914", "X51005677339"], "timings_ms": {"filters": 35.26, "embed": 135.44, "dense": 2.5, "bm25": 3.59, "fuse": 0.14, "rerank": 834.72, "multi_query": 0.0, "retrieve": 1011.65, "llm": 139041.64}}
+{"detail":[{"type":"string_too_short","loc":["body","question"],"msg":"String should have at least 1 character"}],"request_id":"c8a16bb59040439190a7e5659def1f9d"}
 ```
 
 Measured on that run:
-- startup, both models loaded from the local cache: 7.1 s;
-- the `/query` above: 140 s wall;
-- `process_resident_memory_bytes`: 3.85 GB;
-- on SIGTERM the server logged "shutdown complete: Qdrant and SQLite closed", and the Qdrant
-  folder could be opened again immediately afterwards.
+- startup, embedding model loaded from the local cache: 6.6 s;
+- the `/query` above: 144.7 s wall;
+- `process_resident_memory_bytes`: 3.05 GB;
+- all 21 stderr lines were JSON;
+- on SIGTERM the server logged "shutdown complete: Qdrant and SQLite closed".
 
 ## Docker (not verified)
 
@@ -307,11 +308,13 @@ overridden with an environment variable carrying the `RAG_` prefix, or with a `.
 | `RAG_EMBED_MODEL` / `RAG_EMBED_REVISION` | `Qwen/Qwen3-Embedding-0.6B` / `97b0c614…` | embedder, same for documents and queries |
 | `RAG_EMBED_MAX_SEQ_LENGTH` | `1024` | token cap; the longest high-value receipt is 954 tokens |
 | `RAG_EMBED_BATCH_SIZE` | `1` | fastest measured on the test CPU |
+| `RAG_USE_RERANKER` | `false` | rerank the fused candidates with the cross-encoder (off: the M7 evaluation measured better retrieval without it) |
 | `RAG_RERANK_MODEL` / `RAG_RERANK_REVISION` | `BAAI/bge-reranker-base` / `2cfc18c9…` | cross-encoder |
+| `RAG_USE_DENSE` / `RAG_USE_BM25` / `RAG_USE_FILTERS` | `true` / `true` / `true` | retrieval stages; the evaluation's ablations turn one off at a time (dense and BM25 cannot both be off) |
 | `RAG_TOP_K_DENSE` / `RAG_TOP_K_BM25` | `20` / `20` | candidates per retriever per query |
 | `RAG_RRF_K` | `60` | RRF constant |
-| `RAG_RERANK_CANDIDATES` | `20` | fused candidates sent to the reranker (its cost grows with this) |
-| `RAG_RERANK_TOP_N` | `3` | receipts kept after reranking and shown to the LLM. Each full receipt adds ~460 prompt tokens (median), read at ~20 tokens/s on the test CPU |
+| `RAG_RERANK_CANDIDATES` | `20` | fused candidates kept (and sent to the reranker when it is on) |
+| `RAG_RERANK_TOP_N` | `3` | receipts shown to the LLM, after fusion (and reranking, if on). Each full receipt adds ~460 prompt tokens (median), read at ~18 tokens/s on the test CPU |
 | `RAG_MULTI_QUERY` | `false` | multi-query expansion on/off |
 | `RAG_N_QUERIES` | `3` | number of paraphrases |
 | `RAG_LLM_BACKEND` | `ollama` | `ollama` (native `/api/chat`) or `openai` (any `/v1/chat/completions` server, e.g. vLLM) |
@@ -319,7 +322,8 @@ overridden with an environment variable carrying the `RAG_` prefix, or with a `.
 | `RAG_ANSWER_MODEL` / `RAG_REWRITE_MODEL` | `qwen3:4b` / `qwen3:1.7b` | model names as the server knows them |
 | `RAG_LLM_TEMPERATURE` / `RAG_LLM_SEED` | `0.0` / `0` | deterministic decoding |
 | `RAG_LLM_NUM_CTX` | `8192` | Ollama context window: room for up to 5 receipts of ~950 tokens plus the prompt and one retry |
-| `RAG_LLM_TIMEOUT_S` | `300` | per-request timeout; 3 full receipts measured 135 s on the test CPU |
+| `RAG_LLM_TIMEOUT_S` | `300` | per-request timeout; 3 long receipts measured 160 s (cold start) on the test CPU |
+| `RAG_ANSWER_AMOUNT_NOTE` | `true` | when an amount filter chose the receipts, tell the model they already satisfy the amount condition |
 | `RAG_LOG_LEVEL` | `INFO` | JSON log level (`DEBUG` adds the question text) |
 
 Switching to vLLM, for example:
@@ -337,8 +341,8 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
 
 ### Embeddings: Qwen3-Embedding-0.6B
 - Loaded with sentence-transformers at a pinned revision, on CPU, in **float32**. The checkpoint
-  is bf16, but this CPU has no native bf16, where bf16 measured 4.3× slower with per-document
-  cosine ≥ 0.998 against fp32.
+  is bf16, but this CPU has no native bf16: bf16 measured 4.8× slower (16 receipts, 1024-token
+  cap) with per-document cosine ≥ 0.998 against fp32.
 - **Queries** get the model's own instruction prompt (`Instruct: Given a web search query,
   retrieve relevant passages that answer the query\nQuery:`); **documents get no prompt**. Every
   vector is L2-normalised.
@@ -351,8 +355,9 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
   id)`. The embedded client holds a file lock, so only one process can open the folder. Every
   open is wrapped in `closing()` so the lock is always released.
 - **Embedded Qdrant runs exact (brute-force) search.** qdrant-client's local mode scores every
-  vector with numpy; the HNSW settings (`m=16, ef_construct=100`) are stored on the collection
-  but only a Qdrant *server* uses them. With 247 vectors, exact search is at least as accurate as
+  stored vector with numpy (`local_collection.py`, `calculate_distance`); the HNSW block it
+  reports (`m=16, ef_construct=100`) is a fixed placeholder, and only a Qdrant *server* builds an
+  HNSW index. With 247 vectors, exact search is at least as accurate as
   HNSW.
 - **SQLite FTS5** table `records_fts(id, content_hash, text)` for BM25, in the same database.
 - `index` compares the wanted set with what is stored, keyed on (content hash, embedding model,
@@ -391,8 +396,13 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
 - User text cannot inject FTS5 syntax: each word is quoted and the words are OR'ed.
 - **RRF is implemented here**: `score(d) = Σ 1 / (k + rank)` over all lists, rank from 1,
   `math.fsum` for order-independent sums, ties broken by id.
-- The top 20 fused candidates are rescored by **bge-reranker-base** (fp32, 512-token limit for
-  question plus receipt); the top 3 (`RAG_RERANK_TOP_N`) go to the LLM.
+- The top 3 fused candidates (`RAG_RERANK_TOP_N`) go to the LLM.
+- **Optional reranking, off by default.** With `RAG_USE_RERANKER=true`, the top 20 fused
+  candidates are first rescored by **bge-reranker-base** (fp32, 512-token limit for question
+  plus receipt). In the M7 evaluation retrieval was better without it on every metric
+  but recall@20, which is equal because the reranker only reorders the same 20 candidates (MRR
+  0.959 vs 0.905). The M8 clean-room run confirmed it (MRR 0.947 vs 0.892). On item questions it pushed the right receipt out of the top 3, likely because the
+  512-token limit cuts long receipts that the 1024-token embedder and BM25 saw in full.
 - Per-stage timings are returned with every result.
 
 ### Multi-query ([`multiquery.py`](src/invoice_rag/multiquery.py))
@@ -410,6 +420,11 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
   - copy amounts and dates exactly;
   - **never add up or average across receipts, and list each receipt's total instead**;
   - set `found=false` when the receipts don't answer the question.
+- **Amount note.** When a deterministic amount filter chose the receipts ("over RM 164"), the
+  prompt also says that every receipt shown already satisfies that condition
+  (`RAG_ANSWER_AMOUNT_NOTE`). The note is never added to unfiltered or vague questions. It was
+  added because in M7 the model twice answered that no receipt was over the amount ("over RM
+  164", "over RM 367") while shown exactly such a receipt, ranked first.
 - Ollama call: `/api/chat` with `format=<JSON schema>`, `think: false`, `temperature: 0`, a fixed
   `seed`, and `num_ctx: 8192`.
 - **Validation:** the reply must parse into the Pydantic model `Answer{answer: str, citations:
@@ -427,7 +442,10 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
     literally appears in a cited receipt or the question (some receipts print the amount in
     words);
   - only cited ids are blanked from the answer before numbers are checked, and only as whole
-    tokens, so a receipt keyed like an amount (`RM9999`) cannot hide one.
+    tokens, so a receipt keyed like an amount (`RM9999`) cannot hide one;
+  - numbered-list markers ("1.", "2)", "(3)") at the start of list items are not checked as
+    numbers, but only when they really number a list (exactly 1, 2, …, n in order, n ≥ 2), so a
+    lone "Total: 9." is still checked.
 - **Fallbacks:**
   - a failed check gets one retry, with the problems sent back to the model, and then becomes
     `could_not_verify`;
@@ -438,56 +456,48 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
 ## Measured performance
 
 Hardware: Intel i7-9850H (6 cores / 12 threads, no AVX512-bf16), 30 GiB RAM, no GPU, Ubuntu,
-Python 3.13.7, torch 2.15.0+cpu, Ollama 0.13.5.
+Python 3.13.7, torch 2.15.0+cpu, Ollama 0.13.5. All figures below come from the clean-room run
+on 2026-12-03; [VERIFICATION.md](VERIFICATION.md) has the commands and their output.
 
 | Operation | Measured |
 |---|---|
-| `load` (987 receipts) | 987 records, 247 high-value, 1 null total, 0 null dates |
-| `index`, first run (247 receipts, 1024-token cap) | 413 s embedding, 7 min 03 s wall, 3.99 GB peak RSS |
-| `index`, re-run with nothing changed | 0 embedded, sync 0.04 s, 5.3 s wall (model load) |
+| `uv sync` (fresh environment) | 178 s; Python 3.13.7, torch 2.15.0+cpu |
+| `scripts/download_data.py` | 510 MB of parquet fetched in 224 s; JSONL sha256 identical to the one recorded in M0 |
+| `load` (987 receipts) | 987 records, 247 high-value, 1 null total, 0 null dates, 1.4 s |
+| `index`, first run (247 receipts, 1024-token cap) | 391 s embedding, 441 s wall, 4.02 GB peak RSS |
+| `index`, re-run with nothing changed | 0 embedded, sync 0.05 s, 6.7 s wall (model load) |
 | `index` after editing one record | 1 re-embedded |
-| `index` after changing the percentile 75 → 90 | 0 embedded, 148 vectors and 148 FTS rows deleted |
-| Tokens per high-value receipt (Qwen3 tokenizer) | median 459, p95 748, max 954 |
-| Query embedding | 127–176 ms |
-| Filters / dense search / BM25 / fusion | 18–49 ms / 2.7–3.2 ms / 1.0–3.6 ms / < 0.4 ms |
-| Rerank, 20 candidates | 5.28 s (3 / 5 / 13 candidates: 0.80 / 1.29 / 2.87 s) |
-| `search` CLI end to end (incl. model loading) | 8.1–12.5 s wall, 4.0–4.6 GB peak RSS |
+| `index` after changing the percentile 75 → 90 | threshold 141.075, 99 high-value; 0 embedded, 148 vectors and 148 FTS rows deleted |
+| Rebuilt index vs the original from M3 | all 247 vectors identical (max difference 0.0), payloads, FTS rows and records identical |
+| Tokens per high-value receipt (Qwen3 tokenizer) | median 459, p95 748, max 954; 86 over 512, none over 1024 |
+| Embedding, float32 vs bfloat16 (16 receipts) | 0.566 vs 0.119 receipts/s: bf16 4.8× slower, cosine ≥ 0.998 |
+| Per-stage mean over the 158 evaluation questions (full system) | filters 61 ms, query embedding 189 ms, dense search 2.5 ms, BM25 0.7 ms, fusion 0.2 ms |
+| Reranking (when `RAG_USE_RERANKER=true`) | mean 2.4 s per question over 158 questions (up to 20 candidates each); 6.8 s for the 20 candidates of an unfiltered question |
+| `search` CLI, end to end incl. model loading | 7.2 s, 3.99 GB peak RSS (with the reranker: 15.4 s, 4.36 GB) |
 
 ### Answer generation (qwen3:4b Q4_K_M on Ollama 0.13.5, CPU)
 
-Ollama's own timings, with the model's prompt cache cleared before each run:
+Ollama's own timings for the 3 long BEYOND BROTHERS receipts, model unloaded first so the prompt
+cache is empty (`scripts/bench.py llm`):
 
-| Prompt | Prompt tokens | Prompt processing | Generation | LLM wall |
+| Prompt tokens | Prompt processing | Generation | Model load | LLM wall |
 |---|---|---|---|---|
-| 3 full receipts (filtered question) | 2,235 | 110.8 s (20.2 tok/s) | 148 tok, 22.7 s (6.5 tok/s) | 135.2 s |
-| 3 receipts, header line only (experiment, not the default) | 445 | 18.8 s | 148 tok, 15.9 s | 36.4 s |
-| same 3 full receipts on `qwen3:1.7b` (experiment) | 2,241 | 50.6 s (44.3 tok/s) | 70 tok, 5.4 s | 57.5 s |
+| 2,269 | 127.0 s (17.9 tokens/s) | 139 tokens, 25.7 s (5.4 tokens/s) | 6.4 s | 159.5 s |
 
-End-to-end `invoice-rag ask` on the real index with the **current defaults**
-(`RAG_RERANK_TOP_N=3`, `RAG_LLM_TIMEOUT_S=300`), Ollama prompt cache cleared before each question:
-
-| Question | Status | Attempts | LLM time | Wall |
-|---|---|---|---|---|
-| "Which receipts from AEON were over RM 100?" | answered, 3 citations | 1 | 238.9 s | 249 s |
-| "What was the total at BEYOND BROTHERS HARDWARE?" | answered, 3 citations | 1 | 158.6 s | 168 s |
-| "How much did I spend on paint at a hardware store?" | not_found | 1 | 129.6 s | 143 s |
-
-For comparison, the earlier default of 5 receipts (`RAG_RERANK_TOP_N=5`, timeout 900 s) measured
-475.0 s (paint, not_found) and 708.3 s (AEON, 2 attempts, could_not_verify before the
-question-number rule) of LLM time.
-
-- Prompt processing at ~20 tokens/s dominates; model load is 1.2 s.
-- Ollama runner memory with `num_ctx=8192` is 4.11 GB RSS; the `ask` process peaks at 3.99–4.27 GB.
-- **On this CPU an answer takes about 2.5–4 minutes** with the defaults.
-
-Retrieval-quality and answer-quality metrics are in [Evaluation](#evaluation).
+Over the 158 evaluation questions, one full-system answer took mean 49.1 s, median 35.8 s,
+p95 119.2 s, max 174.6 s. That is faster than the benchmark above because the filters often
+leave fewer than 3 receipts: the model was shown 1 receipt for 72 questions, 2 for 17 and 3 for
+46, and the 23 questions with nothing to retrieve never called it.
+- Prompt processing dominates.
+- The Ollama runner holds 4.02 GB RSS with `num_ctx=8192` (`ollama ps` reports 4.1 GB).
+- The API process uses 3.05 GB without the reranker.
 
 ## Evaluation
 
 ```bash
-uv run python scripts/eval.py --out data/eval/run1            # golden set -> 6 systems -> reports
-uv run python scripts/eval.py --out data/eval/run1 --resume   # continue after a crash
-uv run python scripts/eval.py --out data/eval/run1 --report-only
+uv run python scripts/eval.py --out data/eval/run2            # golden set -> 7 systems -> reports
+uv run python scripts/eval.py --out data/eval/run2 --resume   # continue after a crash
+uv run python scripts/eval.py --out data/eval/run2 --report-only
 ```
 
 One command builds the golden set, runs every system, and writes `report.md`, `results.json`
@@ -499,12 +509,12 @@ and `handcheck.md` into `--out`. It uses a fixed seed (`--seed`, default 0).
 
 ### Golden set (`src/invoice_rag/golden.py`)
 
-154 questions, generated from SQLite with SQL ground truth (`relevant` = the high-value receipts
+158 questions, generated from SQLite with SQL ground truth (`relevant` = the high-value receipts
 that answer the question):
 
 | Stratum | Templates | Questions |
 |---|---|---|
-| answerable | A1 vendor total (30), A2 vendor + date (25, including 11 multi-receipt (vendor, date) groups), A3 date lookup (15), A4 exact amount (15), A5 item in the OCR text (12), A6 vendor + amount threshold (6) | 103 |
+| answerable | A1 vendor total (30), A2 vendor + date (25: every (vendor, date) with 2–3 receipts, i.e. 10 with several receipts and 4 with one receipt scanned twice, plus 11 single receipts), A3 date lookup (15), A4 exact amount (15), A5 item in the OCR text (12), A6 vendor + amount threshold (10) | 107 |
 | unanswerable | U1 vendor with only below-threshold receipts (12), U2 invented vendor (8), U3 real vendor on a date without a receipt (6), U4 vendor + date with only below-threshold receipts (4) | 30 |
 | vague | 21 hand-written questions with no vendor or date ("Did I buy any paint?", "What did I spend at restaurants?"), ground truth by a rule over vendor name, OCR text, date or total | 21 |
 
@@ -512,67 +522,78 @@ that answer the question):
   content hash, e.g. the SROIE pair `X51007103641` / `X51007103643`, which appears in U4-001)
   form one class. So do 6 receipts that were scanned twice: same bill number and timestamp,
   slightly different OCR (`NEAR_DUPLICATES`).
-- **Multi-receipt groups.** A (vendor, date) group that is really one receipt scanned twice is
-  labelled as such, not as a multi-receipt group.
-- **Ambiguous vendors are left out of templates.** A template never names a vendor with several
-  spellings, a vendor whose name contains another's, or a known alias (same GST number under two
-  labels).
+- **One shop, several labels.** Vendor labels that share a GST registration number (read from
+  the OCR text) belong to one business. If all their names are OCR-similar (`KEDA PAPAN YEW
+  CHJAN` for `KEDAI PAPAN YEW CHUAN`, the three AEON spellings), they are merged: the question
+  names the shop and its ground truth includes every label's receipts. If the names differ
+  (Mydin / Tri Shaas, Gerbang Alaf / Golden Arches), no template names them. The rule is applied
+  automatically (`vendor_aliases`): 21 spellings merged, 14 labels excluded.
+- **Unambiguous otherwise.** A template never names a vendor with several spellings or a vendor
+  whose name contains another's.
 - **Templated questions have 1–3 relevant receipts,** so a top-3 answer can be complete.
-- **Independent review before the run.** Three reviewers recomputed every ground truth from the
-  raw data and read the receipts behind every vague rule; skeptics then checked their findings.
-  26 confirmed issues were fixed in the data: item synonyms and plurals, rescans, a vendor alias,
-  and 14 vague rules (Malay item names such as SIMEN for cement, dealer-run fuel stations,
-  restaurants not named RESTORAN).
+  "Which receipts…" templates are plural.
+- **Independent review before M7.** Three reviewers recomputed every ground truth from the raw
+  data and read the receipts behind every vague rule; skeptics then checked their findings. 26
+  confirmed issues were fixed in the data, among them item synonyms and plurals, rescans, and 14
+  vague rules (Malay item names such as SIMEN for cement, dealer-run fuel stations, restaurants
+  not named RESTORAN).
 
 ### Systems, scoring and the answer subset
 
-- **Systems:** the full system and 5 ablations, each changing one thing: no reranker; dense
-  only (no BM25); BM25 only (no dense); no metadata filters; multi-query on. Every system runs
-  the production `Retriever` (via the `use_dense` / `use_bm25` / `use_filters` settings) and
-  the production `answer_question`.
+- **Systems:** the full system (the default configuration: no reranker) and 6 ablations, each
+  changing one setting:
+  - reranker on;
+  - dense only (no BM25);
+  - BM25 only (no dense);
+  - no metadata filters;
+  - multi-query on;
+  - no amount note in the prompt.
+
+  Every system runs the production `Retriever` and `answer_question`.
 - **Retrieval metrics** cover all questions that have relevant receipts: recall@1/3/5/20,
-  hit@3, MRR and nDCG@10 over the top 20 reranked candidates. A "ceiling" row shows a perfect
-  ranking's score, because recall@k cannot reach 100 % when a question has more than k relevant
-  receipts.
-- **Answers:** the full system answers all 154 questions. Each ablation answers the same 30, a
-  fixed-seed sample stratified by template.
+  hit@3, MRR and nDCG@10 over the top 20 candidates. A "ceiling" row shows a perfect ranking's
+  score, because recall@k cannot reach 100 % when a question has more than k relevant receipts.
+- **Answers:**
+  - the full system answers all 158 questions;
+  - each retrieval ablation answers the same 30, a fixed-seed sample stratified by template;
+  - the amount-note ablation answers every question whose filter has an amount condition (25),
+    for a paired comparison.
 - **"Correct" means:**
   - "how much" templates (A1, A2): answered, every expected total stated, every citation
     relevant;
-  - "which receipt" templates (A3–A6): answered, citing exactly the relevant receipts;
+  - "which receipts" templates (A3–A6): answered, citing exactly the relevant receipts;
   - unanswerable: refused (`not_found` or `could_not_verify`);
   - vague: answered, with every citation relevant.
 - **Citation precision and recall** are averaged over answered questions only.
 - **Hand check:** `handcheck.md` lists 20 full-system answers (12 answerable, 4 unanswerable, 4
   vague) with the cited receipts' text. Reviewer marks are read from `handcheck_marks.json`.
 
-### Results (run `data/eval/run1`, 2026-12-01, seed 0)
+### Results (clean-room run `data/eval/run2`, 2026-12-03, seed 0)
 
-The full run took 5 h 25 min on the test CPU: 924 work items, 0 LLM errors, no restarts. The
-full reports are in `report.md` and `handcheck.md` in the run folder; the numbers below are
-copied from them.
+The run took 5 h 11 min on the test CPU: 973 work items, 0 LLM errors, no restarts. The numbers
+below are copied from its `report.md`.
 
-**Retrieval** (124 questions with relevant receipts, top 20 candidates):
+**Retrieval** (128 questions with relevant receipts, top 20 candidates):
 
 | System | recall@1 | recall@3 | recall@20 | hit@3 | MRR | nDCG@10 |
 |---|---|---|---|---|---|---|
-| full system | 71.5 | 81.9 | 94.5 | 94.3 | 0.905 | 0.885 |
-| no reranker | **75.3** | **86.0** | 94.5 | **97.6** | **0.959** | **0.932** |
-| dense only (no BM25) | 71.8 | 81.9 | 92.8 | 94.3 | 0.910 | 0.893 |
-| BM25 only (no dense) | 71.2 | 80.8 | 89.9 | 90.3 | 0.872 | 0.856 |
-| no metadata filters | 55.6 | 67.3 | 83.0 | 80.7 | 0.752 | 0.734 |
-| multi-query on | 71.6 | 81.5 | 94.6 | 92.7 | 0.902 | 0.883 |
-| *ceiling (perfect ranking)* | 78.3 | 90.9 | 98.4 | 100.0 | 1.000 | 1.000 |
+| **full system (no reranker)** | 73.6 | 85.6 | 93.8 | **96.1** | 0.947 | 0.924 |
+| reranker on | 69.9 | 80.7 | 93.8 | 92.2 | 0.892 | 0.882 |
+| dense only (no BM25) | 71.4 | 81.9 | 90.7 | 93.8 | 0.934 | 0.905 |
+| BM25 only (no dense) | 72.8 | 83.0 | 89.5 | 93.0 | 0.906 | 0.877 |
+| no metadata filters | 42.1 | 60.7 | 88.6 | 73.4 | 0.676 | 0.689 |
+| multi-query on | 73.9 | 85.8 | 94.0 | 96.1 | 0.957 | 0.935 |
+| *ceiling (perfect ranking)* | 78.0 | 91.2 | 98.4 | 100.0 | 1.000 | 1.000 |
 
-**Answers, full system, all 154 questions:**
+**Answers, full system, all 158 questions:**
 
 | Stratum | n | correct | answered | citation precision (answered) | could not verify |
 |---|---|---|---|---|---|
-| answerable | 103 | **89.3 %** | 97.1 % | 96.7 % | 0.0 % |
+| answerable | 107 | **94.4 %** | 96.3 % | 99.5 % | 0.9 % |
 | unanswerable | 30 | **100 %** refused | 0.0 % | – | 0.0 % |
-| vague | 21 | 61.9 % | 95.2 % | 74.2 % | 4.8 % |
+| vague | 21 | **81.0 %** | 95.2 % | 90.0 % | 0.0 % |
+| all | 158 | **93.7 %** | 77.8 % | 98.0 % | 0.6 % |
 
-Answer time per question: mean 52.0 s, median 35.3 s, p95 132.5 s.
 - 73 % of unanswerable questions never reach the model: their filters leave nothing to
   retrieve.
 
@@ -581,42 +602,58 @@ questions):
 
 | System | correct | answerable | unanswerable | vague | mean answer time (s) |
 |---|---|---|---|---|---|
-| full system | 86.7 | 90.0 | 100.0 | 50.0 | 46.7 |
-| no reranker | 86.7 | 90.0 | 100.0 | 50.0 | 44.9 |
-| dense only | 86.7 | 90.0 | 100.0 | 50.0 | 47.6 |
-| BM25 only | 83.3 | 90.0 | 100.0 | 25.0 | 47.3 |
-| no metadata filters | 73.3 | 75.0 | 83.3 | 50.0 | 111.0 |
-| multi-query on | 86.7 | 90.0 | 100.0 | 50.0 | 53.0 |
+| full system | 90.0 | 95.0 | 100.0 | 50.0 | 48.7 |
+| reranker on | 90.0 | 90.0 | 100.0 | 75.0 | 52.8 |
+| dense only | 90.0 | 90.0 | 100.0 | 75.0 | 48.3 |
+| BM25 only | 83.3 | 90.0 | 100.0 | 25.0 | 47.2 |
+| no metadata filters | 53.3 | 45.0 | 83.3 | 50.0 | 94.3 |
+| multi-query on | 90.0 | 95.0 | 100.0 | 50.0 | 50.9 |
+
+**Amount note** (paired, the 25 questions whose filter has an amount condition):
+
+| | correct |
+|---|---|
+| with the note (default) | **100 %** (25 / 25) |
+| without the note | 68 % (17 / 25) |
+
+The 8 questions right only with the note are all "Which … receipts were over RM x?" (A6); none
+was right only without it. So the note stays on.
 
 **What the numbers say:**
-- **The metadata filters matter most.** Without them retrieval MRR falls from 0.905 to 0.752,
-  one unanswerable question in six gets an answer, and answers take 2.4× as long.
-- **The reranker hurts retrieval here.** Without it, every retrieval metric improves (MRR
-  0.959 vs 0.905). On the failed item questions (A5), the reranker ranked the right receipt 6th,
-  11th or 12th, outside the 3 shown to the model, while fused order ranked the same receipts 1st,
-  3rd or 6th. Its 512-token limit truncating long receipts is the likely cause (not tested). On
-  the 30-question answer subset the two score the same.
-- **Hybrid search is better than BM25 alone,** mainly on vague questions (hit@3 66.7 % vs
-  85.7 %). Dense alone is on par with hybrid here.
-- **Multi-query adds nothing measurable** and costs about 6 s per question.
-- **A model error, not a retrieval error:** A6-001 and A6-002 had exactly the right receipt,
-  ranked 1st, yet qwen3:4b answered "no receipts were over RM 164". It mis-compared the amount
-  on the receipt it was shown.
+- **The metadata filters matter most.** Without them retrieval MRR falls from 0.947 to 0.676,
+  one unanswerable question in six gets an answer, and answers take almost twice as long.
+- **Reranking hurts on this data,** confirming M7: turning it on lowers MRR from 0.947 to 0.892
+  and costs 2.4 s per question. It stays off by default.
+- **Hybrid search has the best overall retrieval** (MRR 0.947 vs 0.934 dense only and 0.906
+  BM25 only). BM25 alone fails on vague questions (hit@3 66.7 % vs 90.5 %). Dense alone loses
+  on templated ones (answerable recall@3 91.3 % vs 96.6 %). On the 21 vague questions, though,
+  dense alone ranks better than hybrid (hit@3 95.2 %, MRR 0.929 vs 0.827).
+- **Multi-query** gives a small retrieval gain (MRR 0.957 vs 0.947) but no answer gain on the
+  subset, for about 2 s more per question; it stays off by default.
+- **What still fails** (full system: 6 of 107 answerable, 4 of 21 vague):
+  - item words (A5):
+    - the receipt ranked 5th or 7th, outside the 3 the model sees (A5-003 grease, A5-007
+      stapler);
+    - the answer failed grounding twice (A5-001 pencil, receipt ranked 2nd);
+    - the model cited a florist's receipt that does not contain "flower" (A5-009);
+    - a receipt that lists the item only as `PAKU` (Malay for nail) was not retrieved (A5-012);
+  - a receipt filed under an OCR-typo vendor label that the filter does not match (A2-018:
+    `TAII ORING` for `TAIL ORING`);
+  - bookshops ranked 5th and 7th (V-003);
+  - "tools", where the model also cited an MR DIY receipt that the rule does not count (V-016);
+  - "late 2017", which no filter understands (V-019);
+  - "my most expensive receipt", which needs a calculation (V-021).
 
-**Hand check (20 items):** I read every cited receipt; my marks are in `handcheck_marks.json`.
-- **Agreed with the automatic score on 18 of 20.**
-- **The 2 disagreements (A5-003, A5-004)** are answers citing a receipt that really lists the
-  item, scored wrong only for not citing every matching receipt. The template says "Which
-  receipt …" (singular), so I would accept them.
-- **V-002 failed because of grounding.** The model's correct draft was rejected because its
-  numbered list ("2.") contained a number that appears in no receipt: a grounding false
-  positive.
+**Hand check (20 items):** I read every cited receipt, and **agreed with the automatic score on
+all 20**; the marks and notes are in `handcheck_marks.json`. One note: V-019 cites a September
+2017 receipt for "late 2017", which the rule counts as wrong (October–December). The wording is
+borderline.
 
-**Known flaw in this run's golden set:** in A6-003, `KEDA PAPAN YEW CHJAN` is an OCR-typo label
-of `KEDAI PAPAN YEW CHUAN`, and its RM 312.70 receipt also answers the question. The model
-cited it correctly. Counted as relevant, the question has 4 receipts, more than top 3 can show,
-so it stays incorrect either way. The golden set is left as it was run, for reproducibility.
-
+**Compared with M7 (`data/eval/run1`, reranker on, older golden set):** answerable 89.3 % →
+94.4 %, vague 61.9 % → 81.0 %, unanswerable 100 % in both. The two runs differ in the defaults
+(reranker off, amount note, list-marker rule) *and* in the golden set (aliases, plural wording,
+158 vs 154 questions), so the per-system ablations above are the fair comparison, not the
+difference between the runs.
 
 ## Testing
 
@@ -630,7 +667,8 @@ uv run mypy                        # strict
 
 - **Unit tests** use small deterministic stand-ins only where the component under test is *our*
   logic: a hash or bag-of-words embedder for index sync and fusion, a scripted LLM for
-  validation and retries, and `httpx.MockTransport` for the HTTP contract of the LLM clients.
+  validation and retries, a fixed list of retrieved receipts when the answer logic is tested,
+  and `httpx.MockTransport` for the HTTP contract of the LLM clients.
   They cover parsing, thresholds, incremental sync, filters, RRF, the FTS5 sanitiser, grounding,
   retries and fallbacks.
 - **Hypothesis property tests:**
@@ -642,12 +680,14 @@ uv run mypy                        # strict
 - **Integration tests** (`-m integration`) use the real Qwen3 embedder, the real bge reranker and
   real Ollama models, with no mocks. They also run the CLI end to end on a small dataset.
 
-Latest results (2026-12-01, after M6), from `scripts/check.sh --all`:
+Latest results (2026-12-03, after M8), from `scripts/check.sh --all` in the working tree:
 
-- ruff check and format clean; `mypy --strict` clean on 41 files.
-- **530 passed, 11 xfailed** (541 collected: 510 unit, 31 integration with the real embedder,
-  reranker and Ollama models), 4 min 42 s wall, **99.74 % line coverage**. The gate is 85 %; it
-  is configured in `pyproject.toml` and shown to fail a run with 3 % coverage.
+- ruff check and format clean; `mypy --strict` clean on 47 files.
+- **611 passed** (580 unit, 31 integration with the real embedder, reranker and Ollama models),
+  321 s in pytest, 5 min 27 s wall, **98.90 % line coverage**. The gate is 85 %; it is
+  configured in `pyproject.toml`. A run of one test file (2.31 % coverage) fails it with exit
+  code 1.
+- The same 611 tests pass in the clean-room copy (303 s in pytest, 98.90 %).
 - M6 found 7 bugs in the source (grounding bypasses, lock handling, log leakage, a truncating
   download, a leaked connection). Each was pinned by a test, then fixed; `tests/README.md` lists
   them. Reverting any single fix on a scratch copy makes its test fail (12 of 12 checked).
@@ -664,15 +704,17 @@ Latest results (2026-12-01, after M6), from `scripts/check.sh --all`:
 - **Embedded Qdrant is exact search, not HNSW** (see above). That's fine at this scale; a Qdrant
   server would be needed for HNSW.
 - **Partial vendor names don't filter.** "Gardenia" doesn't match `GARDENIA BAKERIES`, so the
-  question runs as plain hybrid search with no vendor filter. This will be measured on the M7
-  golden set.
-- **The reranker can hurt natural-language questions.** On "How much did I spend on paint at a
-  hardware store?", all 6 paint receipts were in the fused top 20, but the reranker moved them
-  all out of the top 5. Its 512-token limit truncates long receipts that the 1024-token embedder
-  and BM25 saw in full. This is one observation; the M7 with/without-reranker ablation will
-  measure it.
-- **Answer latency on CPU.** Prompt processing runs at ~20 tokens/s with qwen3:4b, so an answer
-  takes about 2.5–4 minutes with 3 receipts (measured above), and 8–12 minutes with 5.
+  question runs as plain hybrid search with no vendor filter. On the golden set this did not
+  hurt: V-012 "Receipts from Gardenia" ranked a Gardenia receipt first and was answered
+  correctly.
+- **OCR-typo vendor labels can escape the vendor filter.** A receipt stored under
+  `GL HANDICRAFT & TAII ORING` is not matched by a question about `TAIL ORING` (A2-018), so the
+  answer is "not found".
+- **Answer latency on CPU.** Prompt processing runs at ~18 tokens/s with qwen3:4b (see
+  [Measured performance](#measured-performance)). Over the 158 golden questions an answer took
+  49.1 s on average, p95 119.2 s, max 174.6 s; questions whose filters leave nothing to
+  retrieve skip the model. With 5 receipts in the prompt (M4, `RAG_RERANK_TOP_N=5`) the two
+  questions measured took 475 s and 708 s.
 - **Only 3 receipts reach the model.** A question matching more receipts (5 AEON receipts are
   over RM 100) gets an answer about the top 3 only. Raise `RAG_RERANK_TOP_N` (and the timeout)
   to trade latency for completeness.
@@ -686,13 +728,16 @@ Latest results (2026-12-01, after M6), from `scripts/check.sh --all`:
   cited receipt ids are blanked out of an answer before its numbers are checked. A copied
   `[receipt id=…]` label of a receipt the answer does not cite has its digits checked, so the
   answer ends as `could_not_verify`.
-- **The reranker lowers retrieval quality on this data** (see [Evaluation](#evaluation)).
-  It is still on by default, pending a decision.
-- **Numbered lists can fail grounding.** A list marker such as "2." is checked like an amount,
-  so a correct answer formatted as a numbered list can end as `could_not_verify`.
+- **The reranker lowers retrieval quality on this data** (see [Evaluation](#evaluation)), so it
+  is off by default since M8. Turning it on (`RAG_USE_RERANKER=true`) costs 2.4 s per question
+  on average on CPU.
 - **No aggregates or relative dates.** "My most expensive receipt" and "late 2017" are not
   understood: there is no filter or calculation for them.
-- **The answer model can mis-compare amounts** ("over RM 164" with a receipt for 179.50 shown).
+- **The answer model can mis-compare amounts** (M7: shown a 179.50 receipt and asked which were
+  "over RM 164", it answered "No receipts were found that were over RM 164."). Since M8 the prompt states that the retrieved receipts already meet the
+  amount condition, but only when the amount filter was applied: 25 of 25 such questions correct
+  with the note, 17 of 25 without. An amount the filter does not parse still leaves the
+  comparison to the model.
 - **Grounding is lexical.** It checks that numbers and dates exist in cited receipts, not that
   they are attributed to the right field, e.g. a line-item price presented as the total.
 - **Single process, one request at a time.** Embedded Qdrant holds a file lock, so only one

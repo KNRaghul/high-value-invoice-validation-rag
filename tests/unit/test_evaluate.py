@@ -355,14 +355,18 @@ def test_full_run_then_crash_and_resume(
     m = json.loads((out / "manifest.json").read_text())
     qs = evaluate.load_golden(out)
     ids = {q.qid for q in qs}
+    amount = set(m["amount_qids"])
+    assert amount and all(q.template.startswith(("A4", "A6")) for q in qs if q.qid in amount)
     for name in evaluate.SYSTEMS:
         lines = (out / f"{name}.jsonl").read_text().splitlines()
         rows = [json.loads(line) for line in lines]
-        assert sorted(r["qid"] for r in rows) == sorted(ids), name  # complete, no duplicates
+        expected = amount if name == "no_amount_note" else ids  # the note ablation: answers only
+        assert sorted(r["qid"] for r in rows) == sorted(expected), name  # complete, no duplicates
         for qid, row in partial[name].items():  # work done before the crash was kept, not redone
             assert next(r for r in rows if r["qid"] == qid) == row
         answered = {r["qid"] for r in rows if r["mode"] == "answer"}
-        assert answered == (ids if name == "full" else set(m["subset"])), name
+        want = {"full": ids, "no_amount_note": amount}.get(name, set(m["subset"]))
+        assert answered == want, name
     with pytest.raises(SystemExit, match="changed"):
         evaluate.run(
             out,
@@ -375,7 +379,8 @@ def test_full_run_then_crash_and_resume(
         )
 
     summary = evaluate.write_report(out, settings, handcheck_n=6)
-    assert set(summary["systems"]) == set(evaluate.SYSTEMS)
+    assert set(summary["systems"]) == set(evaluate.SYSTEMS) - {"no_amount_note"}
+    assert summary["amount_note"]["n"] == len(amount)  # paired: full vs no note, same questions
     full = summary["systems"]["full"]
     assert full["answers_all"]["all"]["n"] == len(qs)
     assert full["answers_subset"]["all"]["n"] == n_sub
@@ -447,7 +452,7 @@ def test_failed_rows_are_retried_on_resume() -> None:
     assert not evaluate.finished(None, "full", True)
     assert not evaluate.finished({**ok, "status": "llm_error"}, "full", True)
     assert not evaluate.finished({**ok, "mode": "retrieval"}, "full", True)  # answer still owed
-    assert evaluate.finished({"mode": "retrieval", "queries": ["q"]}, "no_rerank", False)
+    assert evaluate.finished({"mode": "retrieval", "queries": ["q"]}, "with_reranker", False)
     assert not evaluate.finished({"mode": "retrieval", "queries": ["q"]}, "multi_query", False)
 
 
@@ -500,3 +505,15 @@ def test_known_rescans_share_a_class(
     qs = golden.build(conn, seed=0, sizes=SIZES, vague=VAGUE)
     a2 = next(q for q in qs if set(q.relevant) == {"X4", "X5"})
     assert a2.note == "the same receipt scanned twice (one relevance class)"
+
+
+def test_plan_orders_work_and_targets_the_note_ablation(qs: list[Question]) -> None:
+    sub = [q.qid for q in qs[:3]]
+    amount = [q.qid for q in qs if q.template.startswith("A4")]
+    work = evaluate.plan(qs, sub, list(evaluate.SYSTEMS), amount)
+    assert len(work) == len(set(work))
+    note = [(qid, a) for n, qid, a in work if n == "no_amount_note"]
+    assert note == [(qid, True) for qid in amount]  # answers only, on amount questions only
+    first_answer = next(i for i, w in enumerate(work) if w[2])
+    assert all(not a for _, _, a in work[:first_answer])  # retrieval-only passes come first
+    assert work[first_answer][0] == "full"
