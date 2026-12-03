@@ -165,7 +165,7 @@ class Retriever:
             t[name] = round(t.get(name, 0.0) + (now - clock) * 1000, 2)
             clock = now
 
-        filters = extract_filters(question, self.vendors)
+        filters = extract_filters(question, self.vendors) if self.s.use_filters else Filters()
         allowed = allowed_ids(self.conn, filters)
         lap("filters")
         if allowed == []:
@@ -173,12 +173,14 @@ class Retriever:
 
         rankings: list[list[str]] = []
         for q in dict.fromkeys([question, *extra_queries]):
-            vec = self.embedder.embed_query(q)
-            lap("embed")
-            rankings.append(dense_search(self.client, vec, self.s.top_k_dense, allowed))
-            lap("dense")
-            rankings.append(bm25_search(self.conn, q, self.s.top_k_bm25, allowed))
-            lap("bm25")
+            if self.s.use_dense:
+                vec = self.embedder.embed_query(q)
+                lap("embed")
+                rankings.append(dense_search(self.client, vec, self.s.top_k_dense, allowed))
+                lap("dense")
+            if self.s.use_bm25:
+                rankings.append(bm25_search(self.conn, q, self.s.top_k_bm25, allowed))
+                lap("bm25")
         fused = rrf(rankings, self.s.rrf_k)[: self.s.rerank_candidates]
         records = store.get_records(self.conn, [i for i, _ in fused])
         hits = [Hit(r, score) for r, (_, score) in zip(records, fused, strict=True)]

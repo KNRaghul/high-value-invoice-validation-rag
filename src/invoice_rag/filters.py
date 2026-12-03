@@ -30,7 +30,7 @@ import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from invoice_rag.parsing import _MONTHS, parse_date
+from invoice_rag.parsing import _MONTHS, parse_date_quiet
 
 FUZZY_RATIO = 0.85
 FUZZY_WORD_RATIO = 0.8
@@ -166,7 +166,7 @@ def _extract_dates(q: str) -> tuple[str | None, str | None, str]:
             text = f"{m[1]} {m[2]} {m[3]}"
         elif m.re is _FULL_DATES[3]:
             text = f"{m[1]} {m[2]}, {m[3]}"
-        iso = parse_date(text)
+        iso = parse_date_quiet(text)
         return take(m, iso, iso)
 
     def month(m: re.Match[str]) -> str:

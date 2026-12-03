@@ -125,7 +125,7 @@ def _reopen_index(c: Components) -> None:
     says degraded, and the next query retries."""
     try:
         _open_index(c)
-    except RuntimeError as e:
+    except (RuntimeError, sqlite3.Error) as e:  # Qdrant lock taken, or SQLite locked/broken
         _close_index(c)
         log.error("could not open the vector index", extra={"error": str(e)})
 

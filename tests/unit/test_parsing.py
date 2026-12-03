@@ -105,3 +105,18 @@ def test_clean_ocr() -> None:
         "MR D.I.Y. (M) SDN BHD\nTOTAL 9.00"
     )
     assert clean_ocr([]) == ""
+
+
+def test_parse_date_quiet_parses_the_same_without_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from invoice_rag.parsing import parse_date_quiet
+
+    with caplog.at_level(logging.DEBUG):
+        assert parse_date_quiet("4/22/2018") == "2018-04-22"
+        assert parse_date_quiet("31/02/2018") is None
+        assert parse_date_quiet("25/12/2018") == parse_date("25/12/2018")
+    assert caplog.records == []
+    with caplog.at_level(logging.WARNING):  # the filter is scoped: parse_date still warns after
+        assert parse_date("31/02/2018") is None
+    assert [r.getMessage() for r in caplog.records] == ["unparseable date '31/02/2018'"]

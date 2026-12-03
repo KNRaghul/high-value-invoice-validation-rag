@@ -43,7 +43,11 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 def connect(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
-    conn.executescript(SCHEMA)
+    try:
+        conn.executescript(SCHEMA)
+    except BaseException:  # e.g. "file is not a database": do not leak the connection
+        conn.close()
+        raise
     return conn
 
 

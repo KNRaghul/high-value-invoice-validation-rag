@@ -217,6 +217,7 @@ def create_app(
             try:
                 return fn(c, *args)
             finally:
+                c.conn.rollback()  # a failed write (e.g. "database is locked") must not keep locks
                 app.state.counts = pipeline.counts(c)
 
         return job

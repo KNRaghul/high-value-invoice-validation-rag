@@ -63,3 +63,7 @@ ignore_missing_imports = true
 testpaths = ["tests"]
 addopts = "-ra -m 'not integration'"
 markers = ["integration: needs the real models and a running Ollama (run with -m integration)"]
+
+[tool.coverage.report]
+fail_under = 85  # any pytest run with --cov fails below this (scripts/check.sh always uses --cov)
+show_missing = true

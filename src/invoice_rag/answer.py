@@ -5,10 +5,17 @@ accepted only when:
 
 - every citation is the id of a receipt that was retrieved and shown to the model;
 - ``found`` answers cite at least one receipt;
-- every date in the answer equals the date of a cited receipt;
-- every other number in the answer appears in a cited receipt (its serialised text, which
-  includes the header total and the OCR body), appears in the user's question (an echoed
-  "over RM 100" is the user's own number, not a claim), or equals the number of cited receipts.
+- every date in the answer equals the date of a cited receipt (a date written without a year,
+  "April 14", must match a cited receipt's day and month);
+- every other number in the answer, including leading-dot amounts such as "RM.99", appears in a
+  cited receipt (its serialised text, which includes the header total and the OCR body), appears
+  in the user's question (an echoed "over RM 100" is the user's own number, not a claim), or
+  equals the number of cited receipts;
+- no amount is written in words ("nine hundred ringgit"), since words cannot be checked against
+  the receipts, unless those words literally appear in a cited receipt or the question.
+
+Only cited receipt ids are blanked out of the answer before numbers are checked, and only as
+whole tokens, so an id that looks like an amount (a receipt keyed "RM9999") cannot hide one.
 
 On failure the model gets one retry with the problems listed; after that the result is
 "could not verify". Sums across receipts are not in any receipt, so they fail the check by
@@ -20,15 +27,16 @@ import re
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import date
 from typing import Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from invoice_rag.config import Settings
-from invoice_rag.filters import _FULL_DATES
+from invoice_rag.filters import _FULL_DATES, _MONTH
 from invoice_rag.llm import LLMClient, LLMError, Message
 from invoice_rag.multiquery import paraphrase
-from invoice_rag.parsing import parse_date
+from invoice_rag.parsing import _MONTHS, parse_date_quiet
 from invoice_rag.records import Record
 from invoice_rag.retrieve import Hit, Retrieval
 
@@ -47,7 +55,44 @@ Rules:
 - If the receipts do not answer the question, set "found" to false and "citations" to [].
 - Keep the answer to one to three sentences. Amounts are in MYR."""
 
-_NUMBER = re.compile(r"(?<![\d.])\d+(?:,\d{3})*(?:\.\d+)?")
+_NUMBER = re.compile(r"(?<!\d)\.?\d+(?:,\d{3})*(?:\.\d+)?")
+_YEARLESS = [
+    re.compile(rf"\b(\d{{1,2}})(?:ST|ND|RD|TH)?(?: OF)? ({_MONTH})\b"),
+    re.compile(rf"\b({_MONTH}) (\d{{1,2}})(?:ST|ND|RD|TH)?\b"),
+]
+_NUMBER_WORDS = set(
+    [
+        "ZERO",
+        "ONE",
+        "TWO",
+        "THREE",
+        "FOUR",
+        "FIVE",
+        "SIX",
+        "SEVEN",
+        "EIGHT",
+        "NINE",
+        "TEN",
+        "ELEVEN",
+        "TWELVE",
+        "THIRTEEN",
+        "FOURTEEN",
+        "FIFTEEN",
+        "SIXTEEN",
+        "SEVENTEEN",
+        "EIGHTEEN",
+        "NINETEEN",
+        "TWENTY",
+        "THIRTY",
+        "FORTY",
+        "FIFTY",
+        "SIXTY",
+        "SEVENTY",
+        "EIGHTY",
+        "NINETY",
+    ]
+)
+_MAGNITUDES = {"HUNDRED", "THOUSAND", "MILLION", "BILLION"}
 
 
 class Answer(BaseModel):
@@ -82,22 +127,51 @@ def numbers(text: str) -> list[float]:
     return [float(m.replace(",", "")) for m in _NUMBER.findall(text)]
 
 
+def amount_words(text: str) -> list[str]:
+    """Words that write an amount: magnitude words (hundred, thousand, ...) anywhere, and number
+    words in a run that ends in "ringgit" or "sen" ("five ringgit"). One right-to-left pass."""
+    found: list[str] = []
+    before_currency = False  # the run of number words to the right ends in RINGGIT/SEN
+    for tok in reversed(re.findall(r"[A-Z]+", text.upper())):
+        if tok in ("RINGGIT", "SEN"):
+            before_currency = True
+        elif tok in _MAGNITUDES or tok in _NUMBER_WORDS or tok == "AND":
+            if tok in _MAGNITUDES or (before_currency and tok != "AND"):
+                found.append(tok)
+        else:
+            before_currency = False
+    return found[::-1]
+
+
 def split_dates(text: str) -> tuple[list[str | None], str]:
     """Dates mentioned in ``text`` (ISO, or None if unparseable) and the text without them."""
     found: list[str | None] = []
 
     def take(m: re.Match[str]) -> str:
         if m.re is _FULL_DATES[2]:
-            found.append(parse_date(f"{m[1]} {m[2]} {m[3]}"))
+            found.append(parse_date_quiet(f"{m[1]} {m[2]} {m[3]}"))
         elif m.re is _FULL_DATES[3]:
-            found.append(parse_date(f"{m[1]} {m[2]}, {m[3]}"))
+            found.append(parse_date_quiet(f"{m[1]} {m[2]}, {m[3]}"))
         else:
-            found.append(parse_date(m[0]))
+            found.append(parse_date_quiet(m[0]))
+        return " "
+
+    def take_yearless(m: re.Match[str]) -> str:
+        day, month = (m[1], m[2]) if m.re is _YEARLESS[0] else (m[2], m[1])
+        mo, d = _MONTHS[month[:3]], int(day)
+        try:
+            date(2000, mo, d)  # a leap year: 29 February is a valid day without a year
+        except ValueError:
+            found.append(None)
+        else:
+            found.append(f"--{mo:02}-{d:02}")  # ISO 8601 form of a date without a year
         return " "
 
     upper = text.upper()
     for rx in _FULL_DATES:
         upper = rx.sub(take, upper)
+    for rx in _YEARLESS:  # full dates are gone, so what is left has no year
+        upper = rx.sub(take_yearless, upper)
     return found, upper
 
 
@@ -110,13 +184,22 @@ def check_grounding(ans: Answer, hits: list[Hit], *, question: str = "") -> list
     if ans.found and not cited:
         problems.append("found is true but no receipt is cited")
     text = ans.answer
-    for rid in shown:
-        text = text.replace(rid, " ")
+    for rid in dict.fromkeys(ans.citations):  # cited ids only, as whole tokens
+        text = re.sub(rf"(?<![\w-]){re.escape(rid)}(?![\w-])", " ", text)
     dates, rest = split_dates(text)
     cited_dates = {r.date for r in cited}
+    cited_days = {d[4:] for d in cited_dates if d}  # "-MM-DD"
     for d in dates:
-        if d is None or d not in cited_dates:
+        if d is None or not (d in cited_dates or (d.startswith("--") and d[1:] in cited_days)):
             problems.append(f"date {d or '(unparseable)'} is not the date of a cited receipt")
+    known_words = set(
+        re.findall(r"[A-Z]+", " ".join([question, *(r.serialise() for r in cited)]).upper())
+    )
+    for word in dict.fromkeys(amount_words(rest)):
+        if word not in known_words:
+            problems.append(
+                f"amount in words ({word.lower()}) cannot be checked against the receipts"
+            )
     pool = {round(x, 2) for r in cited for x in numbers(r.serialise())}
     pool |= {round(r.total, 2) for r in cited if r.total is not None}
     pool |= {round(x, 2) for x in numbers(question)}

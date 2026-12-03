@@ -289,3 +289,36 @@ def test_extra_queries_are_fused(setup: tuple[sqlite3.Connection, QdrantClient])
     assert set(both) == {"H1", "R1"}
     dup = r.retrieve("paint screws", ["paint screws"])  # duplicate query is searched once
     assert [h.record.id for h in dup.hits] == ["H1"]
+
+
+# --- Ablation switches (M7): each turns off exactly one stage of the production retriever ----
+
+
+def test_dense_only_skips_bm25(setup: tuple[sqlite3.Connection, QdrantClient]) -> None:
+    res = make(setup, None, use_bm25=False).retrieve("paint screws")
+    assert "bm25" not in res.timings_ms and "dense" in res.timings_ms
+    q = BagEmbedder().embed_query("paint screws")
+    assert [h.record.id for h in res.hits] == dense_search(setup[1], q, 20)[: len(res.hits)]
+
+
+def test_bm25_only_skips_the_embedder(setup: tuple[sqlite3.Connection, QdrantClient]) -> None:
+    res = make(setup, None, use_dense=False).retrieve("paint screws")
+    assert not {"embed", "dense"} & set(res.timings_ms) and "bm25" in res.timings_ms
+    assert [h.record.id for h in res.hits] == bm25_search(setup[0], "paint screws", 20)[
+        : len(res.hits)
+    ]
+
+
+def test_no_filters_searches_everything(setup: tuple[sqlite3.Connection, QdrantClient]) -> None:
+    assert make(setup, None).retrieve("paint from MR DIY").hits == []  # vendor filter: no match
+    res = make(setup, None, use_filters=False).retrieve("paint from MR DIY")
+    assert res.filters.is_empty and res.allowed is None
+    assert {h.record.id for h in res.hits} >= {"H1"}  # the paint receipts are found again
+
+
+def test_at_least_one_retriever_is_required() -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="cannot both be false"):
+        Settings(_env_file=None, use_dense=False, use_bm25=False)
+    assert Settings(_env_file=None).use_dense and Settings(_env_file=None).use_filters

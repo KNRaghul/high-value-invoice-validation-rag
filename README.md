@@ -17,11 +17,11 @@ a laptop CPU: no GPU, no hosted API.
 Every number in this README was measured on the hardware listed under
 [Measured performance](#measured-performance). Nothing is estimated.
 
-> **Status.** Milestones M0–M5 are built and tested: data, indexes, retrieval, multi-query,
-> grounded answering, a CLI, an HTTP API with JSON logs and Prometheus metrics. The Dockerfile and
-> Compose file are written but **not verified**: no Docker daemon was available to build or run
-> them. Still to come: the full test-quality gates (M6); the evaluation harness with golden
-> questions and ablations (M7); and VERIFICATION.md with a clean-room run (M8).
+> **Status.** Milestones M0–M7 are built and tested: data, indexes, retrieval, multi-query,
+> grounded answering, a CLI, an HTTP API with JSON logs and Prometheus metrics, the test-quality
+> gates, and a measured evaluation with ablations. The Dockerfile and Compose file are written
+> but **not verified**: no Docker daemon was available to build or run them. Still to come:
+> VERIFICATION.md with a clean-room run (M8).
 
 ---
 
@@ -36,6 +36,7 @@ Every number in this README was measured on the hardware listed under
 - [Configuration](#configuration)
 - [Pipeline details](#pipeline-details)
 - [Measured performance](#measured-performance)
+- [Evaluation](#evaluation)
 - [Testing](#testing)
 - [Known limitations](#known-limitations)
 - [Project layout](#project-layout)
@@ -417,9 +418,16 @@ Ollama's own `/v1` endpoint; it has not been run against vLLM.
   - every citation is a receipt that was shown;
   - a `found` answer cites at least one receipt;
   - every date in the answer equals the date of a cited receipt;
-  - every other number appears in a cited receipt's text, or in the user's question (an echoed
-    "over RM 100" is the user's number, not a claim), or equals the number of cited receipts
-    (so "you have 2 receipts" passes).
+  - a date without a year ("April 14") matches a cited receipt's day and month;
+  - every other number, including leading-dot amounts (`RM.99`), appears in a cited receipt's
+    text, or in the user's question (an echoed "over RM 100" is the user's number, not a claim),
+    or equals the number of cited receipts (so "you have 2 receipts" passes);
+  - no amount is written in words ("nine hundred ringgit"): magnitude words (hundred, thousand,
+    million, billion), or number words before "ringgit"/"sen", are a problem unless the word
+    literally appears in a cited receipt or the question (some receipts print the amount in
+    words);
+  - only cited ids are blanked from the answer before numbers are checked, and only as whole
+    tokens, so a receipt keyed like an amount (`RM9999`) cannot hide one.
 - **Fallbacks:**
   - a failed check gets one retry, with the problems sent back to the model, and then becomes
     `could_not_verify`;
@@ -472,8 +480,143 @@ question-number rule) of LLM time.
 - Ollama runner memory with `num_ctx=8192` is 4.11 GB RSS; the `ask` process peaks at 3.99–4.27 GB.
 - **On this CPU an answer takes about 2.5–4 minutes** with the defaults.
 
-Retrieval-quality and answer-quality metrics come from the M7 evaluation harness; none are
-claimed yet.
+Retrieval-quality and answer-quality metrics are in [Evaluation](#evaluation).
+
+## Evaluation
+
+```bash
+uv run python scripts/eval.py --out data/eval/run1            # golden set -> 6 systems -> reports
+uv run python scripts/eval.py --out data/eval/run1 --resume   # continue after a crash
+uv run python scripts/eval.py --out data/eval/run1 --report-only
+```
+
+One command builds the golden set, runs every system, and writes `report.md`, `results.json`
+and `handcheck.md` into `--out`. It uses a fixed seed (`--seed`, default 0).
+- **Crash-safe:** each finished question is appended (and fsync'd) to `<system>.jsonl`.
+- **`--resume`** skips finished questions. It retries rows that ended in `llm_error`, and
+  multi-query rows whose paraphrase call failed. It refuses if the golden set, seed, subset size
+  or settings changed since the run began.
+
+### Golden set (`src/invoice_rag/golden.py`)
+
+154 questions, generated from SQLite with SQL ground truth (`relevant` = the high-value receipts
+that answer the question):
+
+| Stratum | Templates | Questions |
+|---|---|---|
+| answerable | A1 vendor total (30), A2 vendor + date (25, including 11 multi-receipt (vendor, date) groups), A3 date lookup (15), A4 exact amount (15), A5 item in the OCR text (12), A6 vendor + amount threshold (6) | 103 |
+| unanswerable | U1 vendor with only below-threshold receipts (12), U2 invented vendor (8), U3 real vendor on a date without a receipt (6), U4 vendor + date with only below-threshold receipts (4) | 30 |
+| vague | 21 hand-written questions with no vendor or date ("Did I buy any paint?", "What did I spend at restaurants?"), ground truth by a rule over vendor name, OCR text, date or total | 21 |
+
+- **Relevance classes.** Relevance is counted by class, not by record. Identical receipts (same
+  content hash, e.g. the SROIE pair `X51007103641` / `X51007103643`, which appears in U4-001)
+  form one class. So do 6 receipts that were scanned twice: same bill number and timestamp,
+  slightly different OCR (`NEAR_DUPLICATES`).
+- **Multi-receipt groups.** A (vendor, date) group that is really one receipt scanned twice is
+  labelled as such, not as a multi-receipt group.
+- **Ambiguous vendors are left out of templates.** A template never names a vendor with several
+  spellings, a vendor whose name contains another's, or a known alias (same GST number under two
+  labels).
+- **Templated questions have 1–3 relevant receipts,** so a top-3 answer can be complete.
+- **Independent review before the run.** Three reviewers recomputed every ground truth from the
+  raw data and read the receipts behind every vague rule; skeptics then checked their findings.
+  26 confirmed issues were fixed in the data: item synonyms and plurals, rescans, a vendor alias,
+  and 14 vague rules (Malay item names such as SIMEN for cement, dealer-run fuel stations,
+  restaurants not named RESTORAN).
+
+### Systems, scoring and the answer subset
+
+- **Systems:** the full system and 5 ablations, each changing one thing: no reranker; dense
+  only (no BM25); BM25 only (no dense); no metadata filters; multi-query on. Every system runs
+  the production `Retriever` (via the `use_dense` / `use_bm25` / `use_filters` settings) and
+  the production `answer_question`.
+- **Retrieval metrics** cover all questions that have relevant receipts: recall@1/3/5/20,
+  hit@3, MRR and nDCG@10 over the top 20 reranked candidates. A "ceiling" row shows a perfect
+  ranking's score, because recall@k cannot reach 100 % when a question has more than k relevant
+  receipts.
+- **Answers:** the full system answers all 154 questions. Each ablation answers the same 30, a
+  fixed-seed sample stratified by template.
+- **"Correct" means:**
+  - "how much" templates (A1, A2): answered, every expected total stated, every citation
+    relevant;
+  - "which receipt" templates (A3–A6): answered, citing exactly the relevant receipts;
+  - unanswerable: refused (`not_found` or `could_not_verify`);
+  - vague: answered, with every citation relevant.
+- **Citation precision and recall** are averaged over answered questions only.
+- **Hand check:** `handcheck.md` lists 20 full-system answers (12 answerable, 4 unanswerable, 4
+  vague) with the cited receipts' text. Reviewer marks are read from `handcheck_marks.json`.
+
+### Results (run `data/eval/run1`, 2026-12-01, seed 0)
+
+The full run took 5 h 25 min on the test CPU: 924 work items, 0 LLM errors, no restarts. The
+full reports are in `report.md` and `handcheck.md` in the run folder; the numbers below are
+copied from them.
+
+**Retrieval** (124 questions with relevant receipts, top 20 candidates):
+
+| System | recall@1 | recall@3 | recall@20 | hit@3 | MRR | nDCG@10 |
+|---|---|---|---|---|---|---|
+| full system | 71.5 | 81.9 | 94.5 | 94.3 | 0.905 | 0.885 |
+| no reranker | **75.3** | **86.0** | 94.5 | **97.6** | **0.959** | **0.932** |
+| dense only (no BM25) | 71.8 | 81.9 | 92.8 | 94.3 | 0.910 | 0.893 |
+| BM25 only (no dense) | 71.2 | 80.8 | 89.9 | 90.3 | 0.872 | 0.856 |
+| no metadata filters | 55.6 | 67.3 | 83.0 | 80.7 | 0.752 | 0.734 |
+| multi-query on | 71.6 | 81.5 | 94.6 | 92.7 | 0.902 | 0.883 |
+| *ceiling (perfect ranking)* | 78.3 | 90.9 | 98.4 | 100.0 | 1.000 | 1.000 |
+
+**Answers, full system, all 154 questions:**
+
+| Stratum | n | correct | answered | citation precision (answered) | could not verify |
+|---|---|---|---|---|---|
+| answerable | 103 | **89.3 %** | 97.1 % | 96.7 % | 0.0 % |
+| unanswerable | 30 | **100 %** refused | 0.0 % | – | 0.0 % |
+| vague | 21 | 61.9 % | 95.2 % | 74.2 % | 4.8 % |
+
+Answer time per question: mean 52.0 s, median 35.3 s, p95 132.5 s.
+- 73 % of unanswerable questions never reach the model: their filters leave nothing to
+  retrieve.
+
+**Ablations on the shared 30-question subset** (correct; mean answer time on the same
+questions):
+
+| System | correct | answerable | unanswerable | vague | mean answer time (s) |
+|---|---|---|---|---|---|
+| full system | 86.7 | 90.0 | 100.0 | 50.0 | 46.7 |
+| no reranker | 86.7 | 90.0 | 100.0 | 50.0 | 44.9 |
+| dense only | 86.7 | 90.0 | 100.0 | 50.0 | 47.6 |
+| BM25 only | 83.3 | 90.0 | 100.0 | 25.0 | 47.3 |
+| no metadata filters | 73.3 | 75.0 | 83.3 | 50.0 | 111.0 |
+| multi-query on | 86.7 | 90.0 | 100.0 | 50.0 | 53.0 |
+
+**What the numbers say:**
+- **The metadata filters matter most.** Without them retrieval MRR falls from 0.905 to 0.752,
+  one unanswerable question in six gets an answer, and answers take 2.4× as long.
+- **The reranker hurts retrieval here.** Without it, every retrieval metric improves (MRR
+  0.959 vs 0.905). On the failed item questions (A5), the reranker ranked the right receipt 6th,
+  11th or 12th, outside the 3 shown to the model, while fused order ranked the same receipts 1st,
+  3rd or 6th. Its 512-token limit truncating long receipts is the likely cause (not tested). On
+  the 30-question answer subset the two score the same.
+- **Hybrid search is better than BM25 alone,** mainly on vague questions (hit@3 66.7 % vs
+  85.7 %). Dense alone is on par with hybrid here.
+- **Multi-query adds nothing measurable** and costs about 6 s per question.
+- **A model error, not a retrieval error:** A6-001 and A6-002 had exactly the right receipt,
+  ranked 1st, yet qwen3:4b answered "no receipts were over RM 164". It mis-compared the amount
+  on the receipt it was shown.
+
+**Hand check (20 items):** I read every cited receipt; my marks are in `handcheck_marks.json`.
+- **Agreed with the automatic score on 18 of 20.**
+- **The 2 disagreements (A5-003, A5-004)** are answers citing a receipt that really lists the
+  item, scored wrong only for not citing every matching receipt. The template says "Which
+  receipt …" (singular), so I would accept them.
+- **V-002 failed because of grounding.** The model's correct draft was rejected because its
+  numbered list ("2.") contained a number that appears in no receipt: a grounding false
+  positive.
+
+**Known flaw in this run's golden set:** in A6-003, `KEDA PAPAN YEW CHJAN` is an OCR-typo label
+of `KEDAI PAPAN YEW CHUAN`, and its RM 312.70 receipt also answers the question. The model
+cited it correctly. Counted as relevant, the question has 4 receipts, more than top 3 can show,
+so it stays incorrect either way. The golden set is left as it was run, for reproducibility.
+
 
 ## Testing
 
@@ -499,23 +642,22 @@ uv run mypy                        # strict
 - **Integration tests** (`-m integration`) use the real Qwen3 embedder, the real bge reranker and
   real Ollama models, with no mocks. They also run the CLI end to end on a small dataset.
 
-Latest results (2026-12-01, after M5):
+Latest results (2026-12-01, after M6), from `scripts/check.sh --all`:
 
-- `pytest -m "" --cov=invoice_rag`: **368 passed** (340 unit + 28 integration with the real
-  embedder, reranker and Ollama models), 3 min 15 s wall, **99 % line coverage**. Every module
-  is at 100 % except `embed.py` (93 %: two error branches for malformed models) and `cli.py`
-  (97 %: the `__main__` guard).
-- The integration tests include a real `uvicorn` process that receives SIGTERM while a query is
-  running: the query completes (`200`, answered), the lifespan logs "shutdown complete", every
-  stderr line is JSON, and the Qdrant lock is free afterwards.
-- Every bug fix from the M5 review has a test that fails when the fix is removed. This was checked
-  by applying 16 mutants to a scratch copy, one per fix, plus the reviewers' own mutants; all
-  were caught.
-- `test_multi_receipt_answer_lists_totals` (M4) first failed: qwen3:4b wrote its reasoning into
-  the answer field. It passed after the system-prompt rule "answer holds only the final, concise
-  answer… never step-by-step reasoning", with 3 and with 5 receipts in the prompt. This is one
-  test; M7 measures the behaviour at scale.
-- `ruff check` clean; `mypy` (strict) clean on 35 files.
+- ruff check and format clean; `mypy --strict` clean on 41 files.
+- **530 passed, 11 xfailed** (541 collected: 510 unit, 31 integration with the real embedder,
+  reranker and Ollama models), 4 min 42 s wall, **99.74 % line coverage**. The gate is 85 %; it
+  is configured in `pyproject.toml` and shown to fail a run with 3 % coverage.
+- M6 found 7 bugs in the source (grounding bypasses, lock handling, log leakage, a truncating
+  download, a leaked connection). Each was pinned by a test, then fixed; `tests/README.md` lists
+  them. Reverting any single fix on a scratch copy makes its test fail (12 of 12 checked).
+- Every new M6 test was shown to kill a concrete mutant: the source change it guards against was
+  applied to a scratch copy, and the test failed. Independent reviewers re-ran the key mutants.
+- Prompt injection against the real model: receipts whose OCR text tells the model to inflate the
+  total, cite a fake receipt, or pin a planted RM 4,321.00 on another receipt. In both questions
+  tested, qwen3:4b reported the stored totals and cited only receipts it was shown. The test
+  asserts the guarantees (no unshown citations, no number absent from the cited receipts,
+  `sources` showing stored totals), not the model's wording.
 
 ## Known limitations
 
@@ -540,6 +682,17 @@ Latest results (2026-12-01, after M5):
 - **Sums across receipts fail grounding by design.** A total over several receipts appears in no
   single receipt. The prompt asks the model to list each total instead; a computed sum ends as
   `could_not_verify`.
+- **Answers copying an uncited receipt's label fail verification.** Since the M6 fix, only
+  cited receipt ids are blanked out of an answer before its numbers are checked. A copied
+  `[receipt id=…]` label of a receipt the answer does not cite has its digits checked, so the
+  answer ends as `could_not_verify`.
+- **The reranker lowers retrieval quality on this data** (see [Evaluation](#evaluation)).
+  It is still on by default, pending a decision.
+- **Numbered lists can fail grounding.** A list marker such as "2." is checked like an amount,
+  so a correct answer formatted as a numbered list can end as `could_not_verify`.
+- **No aggregates or relative dates.** "My most expensive receipt" and "late 2017" are not
+  understood: there is no filter or calculation for them.
+- **The answer model can mis-compare amounts** ("over RM 164" with a receipt for 179.50 shown).
 - **Grounding is lexical.** It checks that numbers and dates exist in cited receipts, not that
   they are attributed to the right field, e.g. a line-item price presented as the total.
 - **Single process, one request at a time.** Embedded Qdrant holds a file lock, so only one
@@ -562,6 +715,8 @@ Latest results (2026-12-01, after M5):
 
 ```
 scripts/download_data.py     fetch SROIE (pinned revision), keep labels + OCR, delete images
+scripts/eval.py              run the evaluation (resumable), write report.md / handcheck.md
+scripts/check.sh             all quality gates in one command
 src/invoice_rag/
   config.py                  all settings (pydantic-settings, RAG_ env prefix, .env)
   parsing.py                 totals, dates (day-first rules), OCR cleaning
@@ -577,6 +732,8 @@ src/invoice_rag/
   pipeline.py                shared orchestration for CLI and API: load, index, ingest, search, ask, health
   api.py                     FastAPI app: /query /ingest /health /metrics, lifespan, single worker thread
   logs.py                    JSON logging; request id from a ContextVar
+  golden.py                  golden question set with SQL ground truth
+  evaluate.py                evaluation: metrics, ablations, checkpoints, reports
   metrics.py                 Prometheus metrics (per-app registry)
   cli.py                     invoice-rag load | index | search | ask
 Dockerfile, docker-compose.yml   API image + Compose service using the host's Ollama (not verified)

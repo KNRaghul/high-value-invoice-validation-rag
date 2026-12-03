@@ -7,7 +7,7 @@ Every field can be overridden by an environment variable with the ``RAG_`` prefi
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,6 +43,10 @@ class Settings(BaseSettings):
     rerank_top_n: int = Field(default=3, ge=1)  # LLM prompt cost: ~20 tok/s on this CPU
     multi_query: bool = False
     n_queries: int = Field(default=3, ge=1)
+    # Ablation switches (the evaluation turns one off at a time; production keeps all on)
+    use_dense: bool = True
+    use_bm25: bool = True
+    use_filters: bool = True
 
     # Generation backend: native Ollama or any OpenAI-compatible server (e.g. vLLM)
     llm_backend: Literal["ollama", "openai"] = "ollama"
@@ -56,3 +60,9 @@ class Settings(BaseSettings):
 
     # Logging (JSON lines on stderr)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    @model_validator(mode="after")
+    def _one_retriever_at_least(self) -> "Settings":
+        if not (self.use_dense or self.use_bm25):
+            raise ValueError("use_dense and use_bm25 cannot both be false")
+        return self

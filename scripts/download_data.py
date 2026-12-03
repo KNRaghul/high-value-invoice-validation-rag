@@ -29,7 +29,8 @@ def main() -> None:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     count = 0
-    with tempfile.TemporaryDirectory(dir=out.parent) as tmp, out.open("w", encoding="utf-8") as f:
+    part = out.with_name(out.name + ".part")  # replaces `out` only once every split is written
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp, part.open("w", encoding="utf-8") as f:
         for split, filename in SPLITS.items():
             path = hf_hub_download(
                 settings.dataset_repo,
@@ -43,6 +44,7 @@ def main() -> None:
                 f.write(json.dumps({"split": split, **row}, ensure_ascii=False) + "\n")
                 count += 1
             print(f"{split}: {filename} read ({Path(path).stat().st_size / 1e6:.1f} MB parquet)")
+    part.replace(out)
     digest = hashlib.sha256(out.read_bytes()).hexdigest()
     print(f"wrote {count} records to {out} ({out.stat().st_size / 1e6:.2f} MB), sha256={digest}")
     print(f"temporary parquet folder removed: {not Path(tmp).exists()}")

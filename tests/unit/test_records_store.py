@@ -172,3 +172,24 @@ def test_cli_load(
     with closing(sqlite3.connect(db)) as c:
         rev = c.execute("SELECT value FROM meta WHERE key = 'dataset_revision'").fetchone()
     assert rev is not None
+
+
+def test_connect_closes_the_connection_when_the_file_is_not_a_database(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad = tmp_path / "invoices.db"
+    bad.write_bytes(b"this is not a sqlite database" * 100)
+    opened: list[sqlite3.Connection] = []
+    real_connect = sqlite3.connect
+
+    def spy(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        conn: sqlite3.Connection = real_connect(*args, **kwargs)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr(sqlite3, "connect", spy)  # store looks sqlite3.connect up at call time
+    with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+        store.connect(bad)
+    (conn,) = opened
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")

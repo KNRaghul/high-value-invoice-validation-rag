@@ -2,9 +2,13 @@
 
 import logging
 import re
+from contextvars import ContextVar
 from datetime import date
 
 log = logging.getLogger(__name__)
+_quiet: ContextVar[bool] = ContextVar("parse_date_quiet", default=False)
+# Drops parse_date's warnings while parse_date_quiet runs (per thread and task: a ContextVar).
+log.addFilter(lambda record: not _quiet.get())
 
 _MONTHS = {
     m: i
@@ -66,6 +70,17 @@ def parse_date(raw: str | None) -> str | None:
     if result is None:
         log.warning("unparseable date %r", raw)
     return result
+
+
+def parse_date_quiet(raw: str | None) -> str | None:
+    """``parse_date`` without its warnings. For user and model text (questions, answers), where a
+    date-like span that does not parse is ordinary input, and logging it would copy question text
+    into WARNING logs. Receipt labels keep using ``parse_date``, whose warnings flag data issues."""
+    token = _quiet.set(True)
+    try:
+        return parse_date(raw)
+    finally:
+        _quiet.reset(token)
 
 
 def clean_ocr(lines: list[str]) -> str:
